@@ -55,3 +55,15 @@ The tests establish the listed algorithms, invariants and browser workflows. The
 Microphone permission and recording, native print/download dialogs, external-site embedding, full backup restore through the native file chooser, long idle scheduling, touch/mobile layouts, device-loss recovery and cross-browser rendering were not exercised end to end in this session. Relevant pure engines and validation paths were tested where listed above.
 
 No formal startup, memory, GPU throughput or frame-rate benchmark was performed. The renderer is demand-driven for a still wallpaper; applications own and clean up their active timers, event listeners and animation resources.
+
+## Pinball lifecycle hardening addendum (run-A)
+
+The Pinball package (`dist/packages/apps-pinball/`) was extended to close the pause / drain-countdown / ball-number / high-score lifecycle gaps while keeping the 120 Hz fixed-step physics and immutable transition convention unchanged:
+
+- `engine.js`: pause is a hard gate before time, cooldown, flash and drain-timer updates; drain resolution is the guarded once-only `settleDrain` transition; the countdown duration is exported as `DRAIN_COUNTDOWN`.
+- `storage.js` (new): stable `pinball.highScore` / `pinball.sound` keys and defensive `loadHighScore` / `saveHighScore` / `syncHighScore` helpers used by `apps-pinball/index.js` to seed each new game and persist the record at drain/game-over/new-game/close boundaries.
+- `index.js`: the terminal game-over frame forces a final UI render so the score panel cannot stay stale when the RAF loop stops; cleanup cancels RAF, disconnects all observers, unsubscribes resize and removes every window/document listener.
+
+Added tests: `apps-pinball/lifecycle.test.js` (8), `apps-pinball/highscore.test.js` (5, using the real core `Settings`), and `apps-pinball/ui.lifecycle.test.js` (2, dependency-free DOM/RAF harness mounting the real `create`, including a scripted three-ball run with a mid-drain pause/resume and post-close listener/timer/observer assertions).
+
+Verification after the change: `node scripts/test.mjs` reports **109 passed, 0 failed** (the original 94 plus 15 new); `node scripts/check.mjs` validates **74 JavaScript modules** and relative imports. A headless Chromium smoke of the real UI plus `Settings`/localStorage confirmed record loading, canvas drawing, F3 pause rendering and complete listener removal on close.
