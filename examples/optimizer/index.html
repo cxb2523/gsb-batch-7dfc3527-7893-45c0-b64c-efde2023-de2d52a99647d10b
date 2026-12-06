@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Shrinkwrap — batch upload optimizer, a imagepipe example</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: system-ui, sans-serif;
+        background: #faf8f5;
+        color: #23201c;
+      }
+      main {
+        max-width: 860px;
+        margin: 0 auto;
+        padding: 2.5rem 1.25rem;
+      }
+      h1 {
+        font-size: 1.5rem;
+        margin: 0;
+        letter-spacing: -0.02em;
+      }
+      h1 span {
+        color: #c2620f;
+      }
+      .sub {
+        color: #7d766e;
+        margin: 0.3rem 0 1.4rem;
+        font-size: 0.92rem;
+        max-width: 62ch;
+      }
+      .drop {
+        border: 2px dashed #d9d0c3;
+        border-radius: 14px;
+        padding: 2.2rem 1rem;
+        text-align: center;
+        color: #8f867a;
+        cursor: pointer;
+        background: #fff;
+      }
+      .drop.armed {
+        border-color: #c2620f;
+        color: #c2620f;
+        background: #fdf3e7;
+      }
+      .opts {
+        display: flex;
+        gap: 1.4rem;
+        margin: 1rem 0 1.6rem;
+        flex-wrap: wrap;
+        align-items: center;
+        font-size: 0.85rem;
+        color: #4b5157;
+      }
+      .opts label {
+        display: flex;
+        gap: 0.45rem;
+        align-items: center;
+      }
+      select {
+        font: inherit;
+        padding: 0.3rem 0.5rem;
+        border: 1px solid #d9d0c3;
+        border-radius: 7px;
+        background: #fff;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.85rem;
+      }
+      th {
+        text-align: left;
+        font-size: 0.72rem;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #8f867a;
+        padding: 0.5rem 0.6rem;
+        border-bottom: 1px solid #e9e3da;
+      }
+      td {
+        padding: 0.55rem 0.6rem;
+        border-bottom: 1px solid #f1ece4;
+        vertical-align: middle;
+        font-variant-numeric: tabular-nums;
+      }
+      .ph {
+        width: 56px;
+        height: 42px;
+        border-radius: 6px;
+        object-fit: cover;
+        display: block;
+      }
+      .chip {
+        display: inline-block;
+        width: 16px;
+        height: 16px;
+        border-radius: 4px;
+        vertical-align: -3px;
+        border: 1px solid rgba(0, 0, 0, 0.12);
+      }
+      .saving {
+        color: #c2620f;
+        font-weight: 600;
+      }
+      .dl {
+        color: #c2620f;
+      }
+      input[type='file'] {
+        display: none;
+      }
+      .foot {
+        margin-top: 1.4rem;
+        font-size: 0.78rem;
+        color: #8f867a;
+      }
+      .foot a {
+        color: #c2620f;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Shrink<span>wrap</span></h1>
+      <p class="sub">
+        Drop a batch of photos: each is auto-oriented, resized, compressed to a byte budget, and
+        given a ThumbHash placeholder + dominant color for instant-loading UIs — all on-device with
+        <code>imagepipe</code>.
+      </p>
+      <div class="drop" id="drop">drop images here — or click to choose (multiple ok)</div>
+      <input type="file" id="file" accept="image/*" multiple />
+      <div class="opts">
+        <label
+          >Max width
+          <select id="maxw">
+            <option>1200</option>
+            <option selected>1600</option>
+            <option>2400</option>
+          </select>
+        </label>
+        <label
+          >Budget / image
+          <select id="budget">
+            <option value="150000">150 kB</option>
+            <option value="300000" selected>300 kB</option>
+            <option value="600000">600 kB</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="mark" /> watermark</label>
+      </div>
+      <table hidden id="table">
+        <thead>
+          <tr>
+            <th>Placeholder</th>
+            <th>File</th>
+            <th>Before</th>
+            <th>After</th>
+            <th>Saved</th>
+            <th>Color</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p class="foot">
+        The “Placeholder” column is rendered from the ~25-byte ThumbHash, not the image — that's
+        what your users see while the real file loads.
+        <a href="https://github.com/imagepipe/imagepipe">github.com/imagepipe/imagepipe</a>
+      </p>
+    </main>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

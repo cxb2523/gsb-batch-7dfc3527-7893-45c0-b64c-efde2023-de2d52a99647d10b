@@ -1,0 +1,79 @@
+[
+  {
+    "name": "core: imagepipe + defineFilter",
+    "path": "dist/index.js",
+    "import": "{ imagepipe, defineFilter }",
+    "limit": "10 kB"
+  },
+  {
+    "name": "single filter: grayscale",
+    "path": "dist/filters/index.js",
+    "import": "{ grayscale }",
+    "limit": "2 kB"
+  },
+  {
+    "name": "single filter: blur",
+    "path": "dist/filters/index.js",
+    "import": "{ blur }",
+    "limit": "2 kB"
+  },
+  {
+    "name": "all filters",
+    "path": "dist/filters/index.js",
+    "limit": "10 kB"
+  },
+  {
+    "name": "face gravity",
+    "path": "dist/face/index.js",
+    "import": "{ enableFaceGravity }",
+    "limit": "2 kB"
+  },
+  {
+    "name": "thumbhash",
+    "path": "dist/hash/index.js",
+    "import": "{ thumbHash }",
+    "limit": "2 kB"
+  },
+  {
+    "name": "palette",
+    "path": "dist/palette/index.js",
+    "import": "{ palette }",
+    "limit": "2 kB"
+  },
+  {
+    "name": "layers baseline: core ImagePipe",
+    "path": "dist/index.js",
+    "import": "{ ImagePipe }",
+    "limit": "9 kB"
+  },
+  {
+    "name": "layers: document + layer (baseline + 4 kB of its own code)",
+    "path": "dist/layers/index.js",
+    "import": "{ document, layer, fromJSON }",
+    "limit": "13 kB"
+  },
+  {
+    "name": "batch (baseline + its own ~0.3 kB)",
+    "path": "dist/batch/index.js",
+    "import": "{ batch }",
+    "limit": "10 kB"
+  },
+  {
+    "name": "track: landmark tracking loop",
+    "path": "dist/track/index.js",
+    "import": "{ trackFace }",
+    "limit": "2 kB"
+  },
+  {
+    "name": "effects: warp + sticker",
+    "path": "dist/effects/index.js",
+    "import": "{ warp, sticker }",
+    "limit": "4 kB"
+  },
+  {
+    "name": "live (session + renderers + executor kernels, no editor)",
+    "path": "dist/live/index.js",
+    "import": "{ live }",
+    "limit": "5 kB"
+  }
+]

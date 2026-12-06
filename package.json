@@ -1,0 +1,118 @@
+{
+  "name": "imagepipe",
+  "version": "0.6.0",
+  "description": "Zero-dependency, TypeScript-first, in-browser image editing. Small, composable, tree-shakeable.",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "author": "Azeem Hassni <azeemhassni@gmail.com>",
+  "contributors": [
+    "Javed Ahmed <mjavedahmed4@gmail.com>",
+    "Junaid Qadir <junaidqadirb@gmail.com>"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/imagepipe/imagepipe.git"
+  },
+  "homepage": "https://imagepipe.github.io/imagepipe/",
+  "bugs": {
+    "url": "https://github.com/imagepipe/imagepipe/issues"
+  },
+  "keywords": [
+    "image",
+    "image-editing",
+    "image-processing",
+    "canvas",
+    "webgl",
+    "filters",
+    "crop",
+    "resize",
+    "browser",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./batch": {
+      "types": "./dist/batch/index.d.ts",
+      "import": "./dist/batch/index.js"
+    },
+    "./effects": {
+      "types": "./dist/effects/index.d.ts",
+      "import": "./dist/effects/index.js"
+    },
+    "./face": {
+      "types": "./dist/face/index.d.ts",
+      "import": "./dist/face/index.js"
+    },
+    "./filters": {
+      "types": "./dist/filters/index.d.ts",
+      "import": "./dist/filters/index.js"
+    },
+    "./hash": {
+      "types": "./dist/hash/index.d.ts",
+      "import": "./dist/hash/index.js"
+    },
+    "./layers": {
+      "types": "./dist/layers/index.d.ts",
+      "import": "./dist/layers/index.js"
+    },
+    "./live": {
+      "types": "./dist/live/index.d.ts",
+      "import": "./dist/live/index.js"
+    },
+    "./package.json": "./package.json",
+    "./palette": {
+      "types": "./dist/palette/index.d.ts",
+      "import": "./dist/palette/index.js"
+    },
+    "./track": {
+      "types": "./dist/track/index.d.ts",
+      "import": "./dist/track/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "size": "size-limit",
+    "publint": "publint",
+    "changeset": "changeset",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm run test && npm run build && npm run publint && npm run size",
+    "test:browser": "vitest run -c vitest.browser.config.ts",
+    "prepublishOnly": "npm run check"
+  },
+  "devDependencies": {
+    "@changesets/cli": "^2.31.1",
+    "@eslint/js": "^10.0.1",
+    "@size-limit/preset-small-lib": "^13.0.2",
+    "@vitest/browser": "^4.1.10",
+    "@vitest/browser-playwright": "^4.1.10",
+    "eslint": "^10.8.0",
+    "jpeg-js": "^0.4.4",
+    "playwright": "^1.62.0",
+    "prettier": "^3.9.6",
+    "publint": "^0.3.22",
+    "size-limit": "^13.0.2",
+    "tsup": "^8.5.1",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.65.0",
+    "vitest": "^4.1.10"
+  }
+}
