@@ -1,6 +1,7 @@
 import {BUILD_ID} from './room-settings.js?v=1.0.1';
 import {SPECTATOR_VERSION,SPECTATOR_HZ} from './spectator-world.js?v=1.0.1';
 import {transformPacket} from './spectator-codec.js?v=1.0.1';
+import {JOIN_SNAPSHOT_TYPE,JoinSnapshotRegistry,readNativeWorldSample} from './spectator-join-snapshot.js?v=1.0.1';
 import {soundState} from './spectator-audio.js?v=1.0.1';
 import {linkIdForSeat} from './central-link.js?v=1.0.1';
 const token=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
@@ -16,12 +17,33 @@ const soundSource=(room,id,state,grid)=>{
  return links[state.actor]===linkIdForSeat(index+1,room.members.length);
 };
 export class SpectatorService {
- constructor(room,{getWasm=()=>null,onChange=()=>{},onMessage=()=>{}}={}){Object.assign(this,{room,getWasm,onChange,onMessage});this.viewers=new Map();this.tickets=new Map();this.streams=new Map();this.config=null;this.phase='';this.epoch='';this.frames=[];this.orders=[];this.frame=null;this.serial=0;this.busy=false;this.sending=false;this.timer=null;this.generation=0;this.reaper=null;this.audioWatches=new Map();this.audioPolicies=new Map();this.audioLatest=new Map();this.audioCapture=false;this.audioSentAt=-Infinity;this.audioRates=new Map();this.audioBytes=0;}
- snapshot(){return {viewers:[...this.viewers.values()].filter(v=>v.conn.open).map(v=>({id:v.conn.peer,name:v.name,approved:v.approved,relay:v.relay,connected:v.conn.open})),streams:this.streams.size};}
+ constructor(room,{getWasm=()=>null,onChange=()=>{},onMessage=()=>{}}={}){Object.assign(this,{room,getWasm,onChange,onMessage});this.viewers=new Map();this.tickets=new Map();this.streams=new Map();this.config=null;this.phase='';this.epoch='';this.frames=[];this.orders=[];this.frame=null;this.serial=0;this.busy=false;this.sending=false;this.timer=null;this.generation=0;this.reaper=null;this.audioWatches=new Map();this.audioPolicies=new Map();this.audioLatest=new Map();this.audioCapture=false;this.audioSentAt=-Infinity;this.audioRates=new Map();this.audioBytes=0;this.joinSnapshots=new JoinSnapshotRegistry({now:()=>performance.now()});}
+ snapshot(){return {viewers:[...this.viewers.values()].filter(v=>v.conn.open).map(v=>({id:v.conn.peer,name:v.name,approved:v.approved,relay:v.relay,connected:v.conn.open})),streams:this.streams.size,joinSnapshots:this.joinSnapshots.snapshot()};}
  changed(){this.onChange(this.snapshot());}
  reconnect(){return this.room.isHost?this.reassign(this.room.id):this.send(this.room.server,{type:'spectator-reconnect',epoch:this.room.waitEpoch||this.room.epoch});}
  reassign(id){const v=this.viewers.get(id),now=performance.now();if(!this.room.isHost||!v?.approved||!v.conn.open||!['preparing','playing'].includes(this.room.phase)||now-(v.retryAt??-Infinity)<5000)return false;v.retryAt=now;v.previousRelay=v.relay;this.revoke(v);this.assignViewers();return true;}
  send(c,d){if(!c?.open||c.dataChannel?.bufferedAmount>QUEUE)return false;try{c.send(d);return true;}catch{return false;}}
+ // Mid-join snapshot: read the host's current native race sample (vehicle
+ // poses, phase/scene and grid order) and ship a sequenced, scene-tagged
+ // snapshot over the viewer's existing room channel. The registry enforces the
+ // not-started/ended gate, allocates the per-epoch sequence and parks the job
+ // until delivery; leave() cancels it so a departed connection is never written.
+ joinSnapshotSender(id,message){
+  const v=this.viewers.get(id);
+  const conn=v?.conn??this.room.connections?.get(id);
+  if(!v||!conn?.open)return false;
+  return this.send(conn,message);
+ }
+ emitJoinSnapshot(v){
+  if(!this.room.isHost||!v?.conn?.peer||!v.approved)return false;
+  const id=v.conn.peer;
+  if(this.viewers.get(id)!==v)return false;
+  const sample=readNativeWorldSample(this.getWasm());
+  const planned=this.joinSnapshots.request(id,{epoch:this.room.epoch,phase:this.room.phase,sample});
+  if(!planned.ok)return false;
+  return this.joinSnapshots.deliver(id,(viewerId,message)=>this.joinSnapshotSender(viewerId,message));
+ }
+ flushJoinSnapshots(){return this.joinSnapshots.flush((id,message)=>this.joinSnapshotSender(id,message));}
  connection(c){
   const meta=c.metadata;if(!['spectator-control','spectator-stream'].includes(meta?.role))return false;
   if(meta.build!==BUILD_ID||meta.version!==SPECTATOR_VERSION){c.close();return true;}
@@ -31,12 +53,12 @@ export class SpectatorService {
   const room=this.room;if(!room.isHost||c.metadata.token!==room.secret||!['lobby','preparing','playing'].includes(room.phase)||this.viewers.size>=CAP){c.close();return;}
   const v={conn:c,name:name(c.metadata.name),approved:room.visibility==='public',relay:null,last:performance.now()};this.viewers.set(c.peer,v);
   if(!this.reaper)this.reaper=setInterval(()=>this.expire(),2000);
-  c.on('open',()=>{this.send(c,{type:'spectator-status',message:v.approved?'Connected. Waiting for a race.':'Waiting for host approval.'});this.changed();});
+  c.on('open',()=>{this.send(c,{type:'spectator-status',message:v.approved?'Connected. Waiting for a race.':'Waiting for host approval.'});if(v.approved)this.emitJoinSnapshot(v);this.changed();});
   c.on('data',d=>{if(d?.type==='spectator-ping'){const now=performance.now();v.last=now;if(!v.pongAt||now-v.pongAt>=500){v.pongAt=now;this.send(c,{type:'spectator-pong'});}}});
-  const close=()=>{if(this.viewers.get(c.peer)!==v)return;this.viewers.delete(c.peer);this.revoke(v);this.changed();};c.on('close',close);c.on('error',()=>{close();c.close();});this.changed();
+  const close=()=>{if(this.viewers.get(c.peer)!==v)return;this.viewers.delete(c.peer);this.joinSnapshots.leave(c.peer);this.revoke(v);this.changed();};c.on('close',close);c.on('error',()=>{close();c.close();});this.changed();
  }
- expire(now=performance.now()){for(const v of [...this.viewers.values()])if(now-v.last>30000){this.viewers.delete(v.conn.peer);this.revoke(v);if(!v.integrated)v.conn.close();this.changed();}if(!this.viewers.size){clearInterval(this.reaper);this.reaper=null;}}
- approve(id,allow){const v=this.viewers.get(id);if(!this.room.isHost||!v)return;v.approved=!!allow;if(!allow){this.send(v.conn,{type:'spectator-status',message:'The host declined this spectator request.'});v.conn.close();this.viewers.delete(id);}else this.send(v.conn,{type:'spectator-status',message:'Approved. Waiting for a race.'});this.changed();}
+ expire(now=performance.now()){for(const v of [...this.viewers.values()])if(now-v.last>30000){this.viewers.delete(v.conn.peer);this.joinSnapshots.leave(v.conn.peer);this.revoke(v);if(!v.integrated)v.conn.close();this.changed();}this.flushJoinSnapshots();if(!this.viewers.size){clearInterval(this.reaper);this.reaper=null;}}
+ approve(id,allow){const v=this.viewers.get(id);if(!this.room.isHost||!v)return;v.approved=!!allow;if(!allow){this.send(v.conn,{type:'spectator-status',message:'The host declined this spectator request.'});v.conn.close();this.viewers.delete(id);this.joinSnapshots.leave(id);}else{this.send(v.conn,{type:'spectator-status',message:'Approved. Waiting for a race.'});this.emitJoinSnapshot(v);}this.changed();}
  // Only a room with one racing host can use the host as its own relay.
  // Ordinary multiplayer continues to distribute spectators to other drivers.
  get soloHostRelay(){return this.room.isHost&&this.room.members?.length===1&&this.room.members[0].id===this.room.id;}
@@ -59,16 +81,22 @@ export class SpectatorService {
   for(const id of relays){if(id===this.room.id){this.audioLatest.set(source,{bytes,grid,at:performance.now()});continue;}const c=this.room.connections.get(id);if((c?.dataChannel?.bufferedAmount||0)<8192)this.send(c,{type:'spectator-audio-relay',epoch:this.room.epoch,source,bytes,...(grid!==undefined?{grid}:{})});}
  }
  sync(state){
+  // Retry snapshot jobs whose first transport write was gated/failed; sent
+  // jobs are skipped. Viewer removal below cancels jobs for departed ids.
+  this.flushJoinSnapshots();
   if(this.room.isHost&&this.room.waiters){
    const desired=new Map([...this.room.waiters.values()].filter(w=>w.spectator&&!w.needsApproval).map(w=>[w.id,w]));
-   for(const [id,v] of this.viewers)if(v.integrated&&(!desired.has(id)||(id!==this.room.id&&this.room.connections.get(id)!==v.conn))){this.revoke(v);this.viewers.delete(id);}
+   for(const [id,v] of this.viewers)if(v.integrated&&(!desired.has(id)||(id!==this.room.id&&this.room.connections.get(id)!==v.conn))){this.revoke(v);this.viewers.delete(id);this.joinSnapshots.leave(id);}
    for(const [id,w] of desired){
     if(this.viewers.has(id))continue;
     const conn=id===this.room.id?{peer:id,open:true,send:d=>this.onMessage(d),close:()=>{}}:this.room.connections.get(id);
-    if(conn?.open)this.viewers.set(id,{conn,name:w.name,approved:true,relay:null,integrated:true,last:performance.now()});
+    if(conn?.open){const v={conn,name:w.name,approved:true,relay:null,integrated:true,last:performance.now()};this.viewers.set(id,v);
+     // A mid-race arrival gets the host's current native sample immediately;
+     // the registry itself refuses to emit outside the active race phase.
+     this.emitJoinSnapshot(v);}
    }
   }
-  if(this.room.isHost&&this.epoch!==this.room.epoch)for(const v of this.viewers.values())this.revoke(v);
+  if(this.room.isHost&&this.epoch!==this.room.epoch){this.joinSnapshots.setEpoch(this.room.epoch);for(const v of this.viewers.values())this.revoke(v);}
   if(this.room.isHost&&['preparing','playing'].includes(state.phase))this.assignViewers();
   if(state.phase===this.phase&&this.room.epoch===this.epoch){this.changed();return;}
   const old=this.phase;this.phase=state.phase;this.epoch=this.room.epoch;
@@ -117,6 +145,13 @@ export class SpectatorService {
      }
     }
    }catch{} // A malformed optional audio packet never interrupts racing peers.
+   return true;
+  }
+  if(d?.type===JOIN_SNAPSHOT_TYPE){
+   // Join snapshots travel host -> spectator on the room channel. On the
+   // guest the room server connection hands them to the playback controller,
+   // which validates seq/scene and inserts the starting frame.
+   if(!this.room.isHost&&c===this.room.server)this.onMessage(d);
    return true;
   }
   if(!d||!['spectator-grant','spectator-revoke','spectator-assignment','spectator-status'].includes(d.type))return false;
@@ -173,6 +208,6 @@ export class SpectatorService {
   }catch{this.stopStreams('The spectator relay stopped. Drivers are unaffected.');}finally{this.busy=false;}
  }
  stopStreams(message){this.audioWatches.clear();if(this.room.isHost)this.audioPolicy();this.audioPolicies.clear();this.audioCapture=false;this.getWasm()?._daytona_spectator_sound_capture?.(0);this.audioLatest.clear();this.audioRates.clear();this.generation++;clearInterval(this.timer);this.timer=null;this.sending=false;this.config=null;this.frames=[];this.orders=[];this.frame=null;this.getWasm()?._daytona_spectator_replay?.(0,0);for(const s of this.streams.values()){this.send(s.conn,{type:'spectator-wait',message});s.conn.close();}this.streams.clear();this.tickets.clear();this.changed();}
- close(){clearInterval(this.reaper);this.reaper=null;this.stopStreams('The relay left the room. The race continues.');for(const v of this.viewers.values()){this.revoke(v);if(!v.integrated)v.conn.close();}this.viewers.clear();this.phase='';this.epoch='';this.changed();}
+ close(){clearInterval(this.reaper);this.reaper=null;this.stopStreams('The relay left the room. The race continues.');for(const v of this.viewers.values()){this.revoke(v);if(!v.integrated)v.conn.close();}this.viewers.clear();this.joinSnapshots.clear();this.joinSnapshots.setEpoch('');this.phase='';this.epoch='';this.changed();}
 }
 export function spectatorConfig(wasm,room,config){return {epoch:room.epoch,settings:config,members:room.members.map(m=>({id:m.id,name:m.name,cabinet:m.cabinet,skin:m.skin??0})),donor:room.id,host:room.host,eeprom:wasm.HEAPU8.slice(wasm._daytona_eeprom_ptr(),wasm._daytona_eeprom_ptr()+wasm._daytona_eeprom_size()).buffer,drawDistance:wasm._daytona_draw_distance()};}

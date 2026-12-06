@@ -5,6 +5,7 @@ import {linkIdForSeat} from './central-link.js?v=1.0.1';
 import {createRenderer} from './renderer.js?v=1.0.1';
 import {transformPacket} from './spectator-codec.js?v=1.0.1';
 import {SPECTATOR_VERSION,SpectatorWorldBuffer,worldState,worldGridSignature} from './spectator-world.js?v=1.0.1';
+import {JOIN_SNAPSHOT_TYPE,JoinSnapshotGate} from './spectator-join-snapshot.js?v=1.0.1';
 import {ARCADE_STEP_MS} from './simulation-clock.js?v=1.0.1';
 import {mountSpectatorHUD} from './spectator-hud.js?v=1.0.1';
 import {createEnvironment,environmentSnapshot} from './environment.js?v=1.0.1';
@@ -19,6 +20,12 @@ export function createSpectatorPlayback({room,getROM,getVolume=()=>1,root,onStat
   members=[],donor=null,selected=null,latest=null,buffer=new SpectatorWorldBuffer(),raf,lastTick=0,debt=0,currentCamera=-1,
   lastWire=0,handshakeDeadline=0,feedConfigured=false,metricsAt=performance.now(),packets=0,receivedBytes=0,boots=0,failure='';
  let environmentMode='day',renderedWorld=null,environmentClock={run:0,elapsed:0},environmentAt=0,gridKey='',activeIds=new Set();
+ // Join-snapshot validation gate: seq/scene checks plus the "seed only before
+ // playback starts or at a forward scene switch" policy. joinSeed holds the
+ // accepted snapshot sample until the grid config is known and it can be
+ // inserted into the playback buffer as the starting frame.
+ const joinGate=new JoinSnapshotGate({now:()=>performance.now()});
+ let joinSeed=null,joinRejected=0;
  const sharedEnvironment=()=>{const shared=room.environmentState?.()??room.environment?.snapshot();return shared?.run?shared:{run:environmentClock.run,elapsed:environmentClock.run?environmentClock.elapsed+Math.max(0,performance.now()-environmentAt)/1000:0};};
  const environment=createEnvironment({engine:()=>wasm,renderer:()=>renderer,context:()=>({mode:environmentMode,clock:sharedEnvironment()})});
  const audio=createSpectatorAudio({button:$('spectatorSound'),getWasm:()=>wasm,getVolume,ready:()=>prepared,getGrid:()=>worldGridSignature(renderedWorld||latest),onDemand:(on,target)=>{if(stream?.open&&feedConfigured&&members.some(m=>m.id===target))stream.send({type:'spectator-audio-select',target,on});}});
@@ -49,11 +56,38 @@ export function createSpectatorPlayback({room,getROM,getVolume=()=>1,root,onStat
   members=grid;donor=relay;selected=members.find(m=>m.id===selected?.id)||donor;hud.reset(members);hud.select(selected.id);audio.follow(selected.id);
   $('spectatorDriver').replaceChildren(...members.map(m=>{const o=document.createElement('option');o.value=m.id;o.textContent=m.name+' · Car '+m.cabinet;return o;}));$('spectatorDriver').value=selected.id;$('spectatorDriver').disabled=false;$('spectatorFollowing').textContent=selected.name;
   feedConfigured=true;handshakeDeadline=0;lastWire=performance.now();status('Waiting for drivers to enter a race.','waiting');
+  // A join snapshot may have arrived on the room channel before the stream
+  // config; now that the grid is known, validate and insert it as the start.
+  applyJoinSeed();
  }
  const race=s=>s&&s.count>0&&s.scene>=22&&s.scene<=29;
  function accept(s){
   const bytes=new Uint8Array(s.bytes);wasm.HEAPU8.set(bytes,wasm._daytona_spectator_world_input());
   if(!wasm._daytona_spectator_world_accept(bytes.length))throw Error('Could not apply the current race state.');
+ }
+ // Insert a gate-accepted join snapshot into the playback clock as its starting
+ // frame. The member count needed by worldState() arrives with spectator-begin
+ // config, so a snapshot that precedes config is retained and seeded then.
+ function applyJoinSeed(){
+  if(!joinSeed||!feedConfigured||!members.length)return false;
+  if(joinSeed.epoch&&epoch&&joinSeed.epoch!==epoch){joinSeed=null;return false;}
+  let state;
+  try{state=worldState(joinSeed.sampleBuffer||joinSeed.sample?.buffer,members.length);}catch{joinSeed=null;return false;}
+  buffer.insertStart(state,joinSeed.at);
+  latest=state;
+  if(!booting&&initializedCourse!==state.course){void loadCourse(state);}
+  else if(prepared){try{accept(state);}catch{}}
+  return true;
+ }
+ function receiveJoinSnapshot(d){
+  if(!d||d.type!==JOIN_SNAPSHOT_TYPE)return;
+  if(d.epoch)joinGate.setEpoch(d.epoch);
+  let result;
+  try{result=joinGate.handleSnapshot(d);}catch{joinRejected++;return;}
+  if(!result.applied){joinRejected++;return;}
+  const s=result.snapshot;
+  joinSeed={epoch:s.epoch||d.epoch||epoch,seq:s.seq,scene:s.scene,at:performance.now(),sample:s.sample||null,sampleBuffer:s.sampleBuffer||null};
+  applyJoinSeed();
  }
  async function loadCourse(first){
   if(booting||disposed||!race(first))return;
@@ -89,6 +123,9 @@ export function createSpectatorPlayback({room,getROM,getVolume=()=>1,root,onStat
  }
  function receive(s,at){
   if(!buffer.accept(s,at))return;latest=s;lastWire=performance.now();recovery.healthy();
+  // Regular packets advance the playback clock used by the snapshot gate so a
+  // late/old snapshot can never replace an already-progressed replay.
+  joinGate.observeRegular(s);
   if(!race(s)){gridKey='';if(prepared||audio.state().enabled)audio.stop();prepared=false;loading(false);status('Waiting for drivers to enter a race.','waiting');return;}
   const key=`${s.run}:${s.course}:${worldGridSignature(s)}`;
   if(key!==gridKey){
@@ -103,7 +140,10 @@ export function createSpectatorPlayback({room,getROM,getVolume=()=>1,root,onStat
  }
  function connect(assignment){
   if(typeof assignment.relay!=='string'||assignment.relay.length>100||!/^[a-f0-9]{32}$/.test(assignment.ticket||'')||!/^[a-f0-9]{32}$/.test(assignment.epoch||''))throw Error('Invalid spectator assignment.');
-  recovery.connecting(assignment.epoch);reset('Connecting to a live race relay…',true);failure='';status('Connecting to the race feed…','connecting');epoch=assignment.epoch;const ticket=generation;handshakeDeadline=performance.now()+30000;
+  recovery.connecting(assignment.epoch);reset('Connecting to a live race relay…',true);failure='';status('Connecting to the race feed…','connecting');epoch=assignment.epoch;
+  if(joinGate.epoch&&joinGate.epoch!==epoch){joinSeed=null;joinRejected=0;}
+  joinGate.setEpoch(epoch);
+  const ticket=generation;handshakeDeadline=performance.now()+30000;
   const c=stream=room.peer.connect(assignment.relay,{reliable:true,serialization:'binary',metadata:{role:'spectator-stream',build:BUILD_ID,version:SPECTATOR_VERSION,epoch,ticket:assignment.ticket}});
   c.on('open',()=>{if(c!==stream||ticket!==generation)return;if(!feedConfigured)handshakeDeadline=performance.now()+60000;status('Waiting for the player relay to finish preparing…','connecting');});
   let decoding=false,pending=null,configured=false;
@@ -144,7 +184,7 @@ export function createSpectatorPlayback({room,getROM,getVolume=()=>1,root,onStat
  }
  $('spectatorDriver').onchange=()=>{const next=members.find(m=>m.id===$('spectatorDriver').value);if(!next||!activeIds.has(next.id))return;selected=next;hud.select(selected.id);audio.follow(selected.id);};
  status('Drivers are in the lobby.','offline');raf=requestAnimationFrame(frame);
- return {message(d){if(disposed)return;if(d.type==='spectator-assignment'){try{connect(d);}catch(e){stop(e.message);}}else if(d.type==='spectator-status'&&!prepared&&!booting)status(String(d.message||'').slice(0,160),roomPhase==='lobby'?'offline':'connecting');},
+ return {message(d){if(disposed)return;if(d.type==='spectator-assignment'){try{connect(d);}catch(e){stop(e.message);}}else if(d.type===JOIN_SNAPSHOT_TYPE){receiveJoinSnapshot(d);}else if(d.type==='spectator-status'&&!prepared&&!booting)status(String(d.message||'').slice(0,160),roomPhase==='lobby'?'offline':'connecting');},
   sync(state){
    const previous=roomPhase;roomPhase=state.isHost?state.phase:state.phase==='waiting'?state.remotePhase:state.phase;
    // A ticket for the next session may arrive while the last room snapshot
@@ -155,7 +195,7 @@ export function createSpectatorPlayback({room,getROM,getVolume=()=>1,root,onStat
    else if(roomPhase==='playing'){if(previous!=='playing'&&feedConfigured&&!latest)lastWire=performance.now();if(mode==='offline')status('Connecting to the race feed…','connecting');}
   },
   reset,warm(){void ensureReady().catch(e=>status(e.message));},visible(on){const opening=!!on&&!visible;visible=!!on;audio.visible(visible);if(opening&&failure&&['preparing','playing'].includes(roomPhase)){recovery.cancel();room.spectators?.reconnect();}},
-  state:()=>({environment:environment.state(),prepared,booting,boots,course:initializedCourse,frame:wasm?._daytona_total_frames(),scene:latest?.scene,sourceFrame:latest?.frame,queued:buffer.frames.length,received:buffer.received,epoch,relay:donor?.id,target:selected?.id,camera:currentCamera,focus:wasm?._daytona_spectator_focus(),hud:hud.snapshot(),history:false,viewState:mode,feedConfigured,audio:audio.state(),failure,recovery:recovery.state(),localPhase:wasm?._daytona_spectator_world_phase()}),
+  state:()=>({environment:environment.state(),prepared,booting,boots,course:initializedCourse,frame:wasm?._daytona_total_frames(),scene:latest?.scene,sourceFrame:latest?.frame,queued:buffer.frames.length,received:buffer.received,epoch,relay:donor?.id,target:selected?.id,camera:currentCamera,focus:wasm?._daytona_spectator_focus(),hud:hud.snapshot(),history:false,viewState:mode,feedConfigured,audio:audio.state(),failure,recovery:recovery.state(),localPhase:wasm?._daytona_spectator_world_phase(),joinSnapshot:{...joinGate.status(),dropped:joinRejected,seedScene:joinSeed?.scene??null,seedSeq:joinSeed?.seq??null}}),
   dispose(){disposed=true;cancelAnimationFrame(raf);reset('');audio.dispose();renderer?.dispose();renderer=null;wasm=null;}
  };
 }

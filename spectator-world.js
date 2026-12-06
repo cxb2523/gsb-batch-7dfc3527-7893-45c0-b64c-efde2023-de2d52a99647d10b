@@ -19,12 +19,19 @@ export function worldGridSignature(state){const p=state?.words;if(!p||!p[7])retu
 // A bounded interpolation buffer, not an input/history replay. Older states
 // can be dropped independently. Never extrapolate a car or run its physics.
 export class SpectatorWorldBuffer{
- constructor(){this.frames=[];this.serial=-1;this.received=0;}
+ constructor(){this.frames=[];this.serial=-1;this.received=0;this.startedFrom=null;}
  accept(state,at=performance.now()){
   if(this.serial>=0&&((state.frame-this.serial)>>>0)>=0x80000000)return false;
   if(state.frame===this.serial)return false;this.serial=state.frame;this.received++;
   const last=this.frames.at(-1);if(last&&(last.state.run!==state.run||last.state.course!==state.course||last.state.count!==state.count||last.state.words[6]!==state.words[6]||Array.from(state.words.slice(16,16+state.words[6])).some((link,i)=>link!==last.state.words[16+i])))this.frames=[];
   this.frames.push({state,at});if(this.frames.length>8)this.frames.shift();return true;
+ }
+ // Seed the playback clock with a validated join snapshot as its starting
+ // frame. The JoinSnapshotGate only permits this before regular playback has
+ // advanced or at a forward scene switch, so replacing the bounded buffer here
+ // cannot overwrite an already-progressed replay.
+ insertStart(state,at=performance.now()){
+  this.frames=[{state,at}];this.serial=state.frame>>>0;this.received++;this.startedFrom=state;return true;
  }
  sample(now=performance.now()){
   const last=this.frames.at(-1);if(!last)return null;

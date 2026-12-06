@@ -1,0 +1,11 @@
+{
+  "name": "daytona-usa-web",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Daytona USA browser arcade with PeerJS multiplayer and spectator replay.",
+  "scripts": {
+    "test": "node --test tests/spectator-join-snapshot.test.mjs tests/spectator-service-join-snapshot.test.mjs",
+    "test:acceptance": "node tests/acceptance-simulation.mjs"
+  }
+}
