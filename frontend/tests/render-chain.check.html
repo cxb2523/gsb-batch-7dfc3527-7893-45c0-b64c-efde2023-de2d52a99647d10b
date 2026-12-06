@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seedreal Render Chain Acceptance Check</title>
+<style>
+  html, body { margin: 0; background: #0b0a09; color: #e8e2d6; font: 13px/1.45 ui-monospace, Consolas, monospace; }
+  #wrap { display: flex; gap: 16px; padding: 16px; align-items: flex-start; flex-wrap: wrap; }
+  #c { width: 480px; height: 270px; background: #000; border: 1px solid #3a352d; image-rendering: auto; }
+  #report { white-space: pre-wrap; max-width: 900px; margin: 0; padding: 12px 16px; }
+  .pass { color: #7ee08a; }
+  .fail { color: #ff7a6b; font-weight: bold; }
+  h1 { font-size: 15px; margin: 0 0 8px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="480" height="270"></canvas>
+  <pre id="report">running…</pre>
+</div>
+<script type="module" src="./render-chain.check.js"></script>
+</body>
+</html>

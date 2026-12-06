@@ -816,7 +816,16 @@ async function refreshGallery() {
     if (studio.exporting) return;
     const seed = ((Math.random() * 2147483000) | 0) || 1;
     const cand = generateRecipe(seed, base, { keepAudio });
-    const url = studio.thumbnailFor(cand, 3.0 + (i % 4) * 1.1);
+    let url;
+    try {
+      url = studio.thumbnailFor(cand, 3.0 + (i % 4) * 1.1);
+    } catch (err) {
+      // A single thumbnail must never abort the batch or corrupt the shared
+      // render chain (thumbnail rendering is fully isolated now, but a shader
+      // compile failure still has to be contained).
+      console.error("Gallery thumbnail failed", cand.family, seed, err);
+      continue;
+    }
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "thumb";
@@ -867,7 +876,14 @@ function renderFavs() {
 
 $("btnFav").addEventListener("click", () => {
   const r = structuredClone(studio.recipe);
-  const thumb = studio.thumbnailFor(r, studio.player.position() || 3.0);
+  let thumb;
+  try {
+    thumb = studio.thumbnailFor(r, studio.player.position() || 3.0);
+  } catch (e) {
+    console.error("Favorite thumbnail failed", e);
+    toast(t("toast.thumbErr", { msg: e.message }), true);
+    return;
+  }
   const list = loadFavorites();
   list.unshift({ title: trRecipeTitle(r), recipe: r, thumb, saved: Date.now() });
   saveFavorites(list);

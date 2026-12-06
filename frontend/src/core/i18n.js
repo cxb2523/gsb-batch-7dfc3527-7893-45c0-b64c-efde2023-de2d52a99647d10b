@@ -279,6 +279,7 @@ export const STRINGS = {
     // Dropzone & toasts
     "drop.hint": "Audio-Datei (MP3/WAV/OGG/FLAC) oder Projekt-JSON hier ablegen",
     "toast.favSaved": "In Favoriten gespeichert.",
+    "toast.thumbErr": "Thumbnail konnte nicht gerendert werden: {msg}",
     "toast.png3d": "3D-PNG ({tag}) gespeichert.",
     "toast.pngHdr": "16-Bit HDR-PNG ({tag}) gespeichert.",
     "toast.png": "PNG-Standbild gespeichert.",
@@ -556,6 +557,7 @@ export const STRINGS = {
     // Dropzone & toasts
     "drop.hint": "Drop an audio file (MP3/WAV/OGG/FLAC) or project JSON here",
     "toast.favSaved": "Saved to favorites.",
+    "toast.thumbErr": "Thumbnail could not be rendered: {msg}",
     "toast.png3d": "3D PNG ({tag}) saved.",
     "toast.pngHdr": "16-bit HDR PNG ({tag}) saved.",
     "toast.png": "PNG still frame saved.",

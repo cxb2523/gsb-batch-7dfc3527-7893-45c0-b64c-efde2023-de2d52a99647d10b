@@ -329,23 +329,41 @@ function compileShader(gl, type, src) {
 }
 
 class GlProgram {
-  constructor(gl, vertShader, fragSrc) {
+  constructor(gl, vertShader, fragSrc, stats = null) {
     const t0 = performance.now();
     this.gl = gl;
-    const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
+    this.stats = stats;
+    const fs = this._compileShader(gl.FRAGMENT_SHADER, fragSrc);
     const p = gl.createProgram();
+    if (stats) stats.programsCreated++;
     gl.attachShader(p, vertShader);
     gl.attachShader(p, fs);
     gl.linkProgram(p);
     gl.deleteShader(fs);
+    if (stats) stats.shadersDeleted++;
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
       const log = gl.getProgramInfoLog(p) || "Shader link error";
       gl.deleteProgram(p);
+      if (stats) stats.programsDeleted++;
       throw new Error(log);
     }
     this.p = p;
     this.locs = new Map();
     this.compileMs = performance.now() - t0;
+  }
+  _compileShader(type, src) {
+    const gl = this.gl;
+    const s = gl.createShader(type);
+    if (this.stats) this.stats.shadersCreated++;
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(s) || "Shader compile error";
+      gl.deleteShader(s);
+      if (this.stats) this.stats.shadersDeleted++;
+      throw new Error(log);
+    }
+    return s;
   }
   loc(name) {
     if (!this.locs.has(name)) this.locs.set(name, this.gl.getUniformLocation(this.p, name));
@@ -357,11 +375,15 @@ class GlProgram {
   f3(name, v) { const l = this.loc(name); if (l) this.gl.uniform3f(l, v[0], v[1], v[2]); }
   destroy() {
     this.gl.deleteProgram(this.p);
+    if (this.stats) this.stats.programsDeleted++;
   }
 }
 
-function makeTarget(gl, w, h, useFloat) {
-  const tex = gl.createTexture();
+// One offscreen color target (texture + framebuffer) with linear filtering.
+// Owned by ShaderRenderer; all creation/deletion goes through the renderer's
+// counting helpers so resource growth is observable and bounded.
+function targetFromGl(gl, w, h, useFloat, createTexture, createFramebuffer) {
+  const tex = createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
   if (useFloat) {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
@@ -372,17 +394,12 @@ function makeTarget(gl, w, h, useFloat) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  const fb = gl.createFramebuffer();
+  const fb = createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
   const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  if (!ok && useFloat) {
-    gl.deleteTexture(tex);
-    gl.deleteFramebuffer(fb);
-    return makeTarget(gl, w, h, false);
-  }
-  return { tex, fb, w, h, isFloat: useFloat };
+  return { tex, fb, w, h, isFloat: !!useFloat && ok, complete: ok };
 }
 
 export class ShaderRenderer {
@@ -402,17 +419,34 @@ export class ShaderRenderer {
     this.useFloat = !!gl.getExtension("EXT_color_buffer_float");
     this.canCanvasHdr = this.useFloat && typeof gl.drawingBufferStorage === "function" && "drawingBufferColorSpace" in gl;
     this.canvasHdr = false;
+    this._canvasStorageHdr = false; // whether the canvas currently has HDR (RGBA16F) storage
     this.canvasW = 0;
     this.canvasH = 0;
-    gl.bindVertexArray(gl.createVertexArray());
-    this.vert = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
-    this.blurProg = new GlProgram(gl, this.vert, BLUR_SRC);
-    this.compProg = new GlProgram(gl, this.vert, COMPOSITE_SRC);
-    this.anaProg = new GlProgram(gl, this.vert, ANAGLYPH_SRC);
-    this.yuvProg = new GlProgram(gl, this.vert, YUV_SRC);
-    this.p010Prog = new GlProgram(gl, this.vert, P010_SRC);
 
-    this.cache = new Map(); // glsl -> GlProgram
+    // Lifecycle accounting for every GL object this renderer owns. The
+    // "*Created - *Deleted" deltas are the live resource counts used by the
+    // thumbnail-refresh leak checks.
+    this.stats = {
+      texturesCreated: 0, texturesDeleted: 0,
+      framebuffersCreated: 0, framebuffersDeleted: 0,
+      programsCreated: 0, programsDeleted: 0,
+      shadersCreated: 0, shadersDeleted: 0,
+      thumbnailRenders: 0,
+    };
+
+    gl.bindVertexArray(gl.createVertexArray());
+    this.vert = this._compileVertexShader(VERT_SRC);
+    this.blurProg = new GlProgram(gl, this.vert, BLUR_SRC, this.stats);
+    this.compProg = new GlProgram(gl, this.vert, COMPOSITE_SRC, this.stats);
+    this.anaProg = new GlProgram(gl, this.vert, ANAGLYPH_SRC, this.stats);
+    this.yuvProg = new GlProgram(gl, this.vert, YUV_SRC, this.stats);
+    this.p010Prog = new GlProgram(gl, this.vert, P010_SRC, this.stats);
+
+    this.cache = new Map(); // glsl -> GlProgram (LRU, capped)
+    // glsl keys pinned while a render pass is using their program; the LRU
+    // evictor never deletes a pinned program.
+    this.pinned = new Map();
+    this.lastPass = null;
     this.w = 0;
     this.h = 0;
     this.targetA = null;
@@ -426,9 +460,91 @@ export class ShaderRenderer {
     this.hdrTarget = null;
     this.p010Target = null;
 
+    // Dedicated reusable thumbnail scratch (independent size, always RGBA8).
+    this.thumbTarget = null;
+    this.thumbCanvas = null;
+    this.thumbCtx = null;
+    this.thumbImage = null;
+    this.thumbRaw = null;
+
     const info = gl.getExtension("WEBGL_debug_renderer_info");
     this.device = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
     this.lastCompileMs = 0;
+  }
+
+  // ---- Counted GL object creation / deletion (single lifecycle chokepoint) ----
+  _createTexture() { const t = this.gl.createTexture(); this.stats.texturesCreated++; return t; }
+  _deleteTexture(t) { if (!t) return; this.gl.deleteTexture(t); this.stats.texturesDeleted++; }
+  _createFramebuffer() { const f = this.gl.createFramebuffer(); this.stats.framebuffersCreated++; return f; }
+  _deleteFramebuffer(f) { if (!f) return; this.gl.deleteFramebuffer(f); this.stats.framebuffersDeleted++; }
+  _deleteProgram(p) { if (!p) return; this.gl.deleteProgram(p); this.stats.programsDeleted++; }
+  _deleteShader(s) { if (!s) return; this.gl.deleteShader(s); this.stats.shadersDeleted++; }
+
+  _compileVertexShader(src) {
+    const gl = this.gl;
+    const s = gl.createShader(gl.VERTEX_SHADER);
+    this.stats.shadersCreated++;
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(s) || "Vertex shader compile error";
+      gl.deleteShader(s);
+      this.stats.shadersDeleted++;
+      throw new Error(log);
+    }
+    return s;
+  }
+
+  createTarget(w, h, useFloat) {
+    const gl = this.gl;
+    const tw = Math.max(1, Math.floor(w));
+    const th = Math.max(1, Math.floor(h));
+    const t = targetFromGl(gl, tw, th, !!useFloat, () => this._createTexture(), () => this._createFramebuffer());
+    if (!t.complete && useFloat) {
+      // Float render targets unsupported: release the incomplete pair and fall
+      // back to an 8-bit target.
+      this._deleteTexture(t.tex);
+      this._deleteFramebuffer(t.fb);
+      return this.createTarget(tw, th, false);
+    }
+    return t;
+  }
+
+  deleteTarget(t) {
+    if (!t) return;
+    if (t.tex) this._deleteTexture(t.tex);
+    if (t.fb) this._deleteFramebuffer(t.fb);
+  }
+
+  // Snapshot of every state the thumbnail path must not disturb.
+  getState() {
+    const t = (x) => (x ? { w: x.w, h: x.h, isFloat: !!x.isFloat } : null);
+    return {
+      canvasWidth: this.canvas.width,
+      canvasHeight: this.canvas.height,
+      canvasW: this.canvasW,
+      canvasH: this.canvasH,
+      canvasHdr: !!this.canvasHdr,
+      canvasStorageHdr: !!this._canvasStorageHdr,
+      internalW: this.w,
+      internalH: this.h,
+      targetA: t(this.targetA),
+      targetB: t(this.targetB),
+      bloomA: t(this.bloomA),
+      bloomB: t(this.bloomB),
+      eyeLeft: t(this.eyeLeft),
+      eyeRight: t(this.eyeRight),
+      hdrTarget: t(this.hdrTarget),
+      thumbTarget: t(this.thumbTarget),
+      cacheSize: this.cache.size,
+      pinnedKeys: this.pinned.size,
+      lastPass: this.lastPass ? { ...this.lastPass } : null,
+      liveTextures: this.stats.texturesCreated - this.stats.texturesDeleted,
+      liveFramebuffers: this.stats.framebuffersCreated - this.stats.framebuffersDeleted,
+      livePrograms: this.stats.programsCreated - this.stats.programsDeleted,
+      liveShaders: this.stats.shadersCreated - this.stats.shadersDeleted,
+      thumbnailRenders: this.stats.thumbnailRenders,
+    };
   }
 
   getProgram(glsl) {
@@ -439,16 +555,61 @@ export class ShaderRenderer {
       this.cache.set(glsl, prog);
       return prog;
     }
-    prog = new GlProgram(this.gl, this.vert, glsl);
+    prog = new GlProgram(this.gl, this.vert, glsl, this.stats);
     this.lastCompileMs = prog.compileMs;
     this.cache.set(glsl, prog);
-    if (this.cache.size > 48) {
-      const oldestKey = this.cache.keys().next().value;
+    this.evictPrograms();
+    return prog;
+  }
+
+  // LRU cap. Entries pinned by an in-flight render pass (the A/B scenes of the
+  // current frame) are never evicted, so a newly compiled B program can never
+  // cause the still-needed A program to be deleted.
+  evictPrograms(limit = 48) {
+    while (this.cache.size > limit) {
+      let oldestKey = null;
+      for (const key of this.cache.keys()) {
+        if (!this.pinned.has(key)) { oldestKey = key; break; }
+      }
+      if (oldestKey === null) break; // every cached program is in use right now
       const old = this.cache.get(oldestKey);
       this.cache.delete(oldestKey);
       old?.destroy();
     }
-    return prog;
+  }
+
+  pinGlsl(glsl) {
+    if (!glsl) return;
+    this.pinned.set(glsl, (this.pinned.get(glsl) || 0) + 1);
+  }
+
+  unpinGlsl(glsl) {
+    if (!glsl) return;
+    const n = (this.pinned.get(glsl) || 1) - 1;
+    if (n <= 0) this.pinned.delete(glsl);
+    else this.pinned.set(glsl, n);
+  }
+
+  // Switching scenes: keep exactly the GLSL strings the new scene set uses.
+  // Identical GLSL (e.g. uniform-only edits, palette/slider changes) stays in
+  // the cache and the compiled program is reused; superseded programs are
+  // released immediately. Pinned programs are always spared.
+  retainPrograms(keepGlsls) {
+    const keep = new Set(keepGlsls || []);
+    for (const key of [...this.cache.keys()]) {
+      if (keep.has(key) || this.pinned.has(key)) continue;
+      const old = this.cache.get(key);
+      this.cache.delete(key);
+      old?.destroy();
+    }
+  }
+
+  clearProgramCache() {
+    for (const [key, prog] of [...this.cache.entries()]) {
+      if (this.pinned.has(key)) continue;
+      this.cache.delete(key);
+      prog?.destroy();
+    }
   }
 
   validate(glsl) {
@@ -465,49 +626,70 @@ export class ShaderRenderer {
     const wantHdr = !!(canvasHdr && this.canCanvasHdr);
     const sizeChanged = this.canvas.width !== canvasW || this.canvas.height !== canvasH || this.canvasW !== canvasW || this.canvasH !== canvasH;
     if (sizeChanged || this.canvasHdr !== wantHdr) {
-      if (this.canvas.width !== canvasW || this.canvas.height !== canvasH) {
+      const dimsChanged = this.canvas.width !== canvasW || this.canvas.height !== canvasH;
+      if (dimsChanged) {
+        // Resizing the backing store resets the default drawing buffer to RGBA8.
         this.canvas.width = canvasW;
         this.canvas.height = canvasH;
       }
       this.canvasW = canvasW;
       this.canvasH = canvasH;
+      const hdrToggled = this.canvasHdr !== wantHdr;
       this.canvasHdr = wantHdr;
       if (this.canCanvasHdr) {
         try {
           if (wantHdr) {
+            // Live HDR: the canvas must keep an RGBA16F + linear-P3 storage.
+            // Re-apply after every resize (the width/height assignment above
+            // resets the buffer) and on SDR->HDR switch.
             gl.drawingBufferStorage(gl.RGBA16F, canvasW, canvasH);
             gl.drawingBufferColorSpace = "display-p3-linear";
-          } else {
+            this._canvasStorageHdr = true;
+          } else if (this._canvasStorageHdr || hdrToggled) {
+            // HDR->SDR restore: explicitly put the canvas back to 8-bit sRGB so
+            // no 16F/HDR state leaks into the normal preview or thumbnail path.
             gl.drawingBufferStorage(gl.RGBA8, canvasW, canvasH);
             gl.drawingBufferColorSpace = "srgb";
+            this._canvasStorageHdr = false;
+          } else {
+            // Plain SDR resize: the canvas.width/height reallocation already
+            // provides standard RGBA8; only (re)assert the color space. Avoid
+            // a redundant drawingBufferStorage(RGBA8) call (some ANGLE/WARP
+            // drivers flag it INVALID_OPERATION even though rendering works).
+            gl.drawingBufferColorSpace = "srgb";
+            this._canvasStorageHdr = false;
           }
         } catch {
           this.canvasHdr = false;
+          this._canvasStorageHdr = false;
         }
       }
     }
-    if (this.w === w && this.h === h) return;
+    if (this.w === w && this.h === h && this.targetA) return;
     this.w = w;
     this.h = h;
-    const del = (t) => {
-      if (!t) return;
-      gl.deleteTexture(t.tex);
-      gl.deleteFramebuffer(t.fb);
-    };
-    del(this.targetA);
-    del(this.targetB);
-    del(this.eyeLeft);
-    del(this.eyeRight);
-    del(this.bloomA);
-    del(this.bloomB);
-    this.targetA = makeTarget(gl, w, h, this.useFloat);
-    this.targetB = makeTarget(gl, w, h, this.useFloat);
-    this.eyeLeft = null;
-    this.eyeRight = null;
+    // Allocate the new target set first; only release the old one once the new
+    // set exists. This keeps targetA/targetB/bloom valid for the whole resize
+    // and prevents leaked/orphaned GL objects on size churn.
+    const nextA = this.createTarget(w, h, this.useFloat);
+    const nextB = this.createTarget(w, h, this.useFloat);
     const bw = Math.max(2, Math.floor(w / 4));
     const bh = Math.max(2, Math.floor(h / 4));
-    this.bloomA = makeTarget(gl, bw, bh, this.useFloat);
-    this.bloomB = makeTarget(gl, bw, bh, this.useFloat);
+    const nextBloomA = this.createTarget(bw, bh, this.useFloat);
+    const nextBloomB = this.createTarget(bw, bh, this.useFloat);
+    this.deleteTarget(this.targetA);
+    this.deleteTarget(this.targetB);
+    this.deleteTarget(this.bloomA);
+    this.deleteTarget(this.bloomB);
+    this.targetA = nextA;
+    this.targetB = nextB;
+    this.bloomA = nextBloomA;
+    this.bloomB = nextBloomB;
+    // Stereo eye targets are size/float keyed and lazily rebuilt by render().
+    this.deleteTarget(this.eyeLeft);
+    this.deleteTarget(this.eyeRight);
+    this.eyeLeft = null;
+    this.eyeRight = null;
   }
 
   drawScene(glsl, target, u) {
@@ -548,13 +730,33 @@ export class ShaderRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  renderPass({ glslA, glslB = null, mix = 0, uniforms, uniformsB = null, post, outFb = null, rect = null }) {
+  renderPass({ glslA, glslB = null, mix: mixInput = 0, uniforms, uniformsB = null, post, outFb = null, rect = null }) {
     const gl = this.gl;
     gl.disable(gl.BLEND);
+    // Normalize the transition parameter: mix is always in [0,1]. At <= epsilon
+    // the B scene/target is completely excluded from drawing and compositing;
+    // at >= 1 B fully replaces A (B is still drawn so targetB is valid).
+    const mix = Math.min(1, Math.max(0, Number.isFinite(mixInput) ? mixInput : 0));
+    const hasB = !!(glslB && mix > 0.001);
 
-    // 1. Render scene A (and B if crossfading or seamless looping)
+    // Keep both scene programs alive in the LRU cache for the whole pass, so
+    // compiling B (which may evict) can never delete the program A is using.
+    this.pinGlsl(glslA);
+    if (hasB) this.pinGlsl(glslB);
+    try {
+      this._renderPassBody({ glslA, glslB, mix, hasB, uniforms, uniformsB, post, outFb, rect });
+    } finally {
+      this.unpinGlsl(glslA);
+      if (hasB) this.unpinGlsl(glslB);
+    }
+    this.lastPass = { mix, hasB, drewA: !!glslA, drewB: hasB };
+  }
+
+  _renderPassBody({ glslA, glslB, mix, hasB, uniforms, uniformsB, post, outFb, rect }) {
+    const gl = this.gl;
+
+    // 1. Render scene A (and B iff a crossfade is actually in progress)
     this.drawScene(glslA, this.targetA, uniforms);
-    const hasB = glslB && mix > 0.001;
     if (hasB) {
       this.drawScene(glslB, this.targetB, uniformsB || uniforms);
     }
@@ -624,13 +826,9 @@ export class ShaderRenderer {
   }
 
   ensureHdrTarget(w, h) {
-    const gl = this.gl;
     if (this.hdrTarget && this.hdrTarget.w === w && this.hdrTarget.h === h) return this.hdrTarget;
-    if (this.hdrTarget) {
-      gl.deleteTexture(this.hdrTarget.tex);
-      gl.deleteFramebuffer(this.hdrTarget.fb);
-    }
-    this.hdrTarget = makeTarget(gl, w, h, this.useFloat);
+    this.deleteTarget(this.hdrTarget);
+    this.hdrTarget = this.createTarget(w, h, this.useFloat);
     return this.hdrTarget;
   }
 
@@ -643,10 +841,10 @@ export class ShaderRenderer {
       this.resize(width, height, width, height, { canvasHdr: useCanvasHdr });
       const needFloatEyes = useCanvasHdr && this.useFloat;
       if (!this.eyeLeft || this.eyeLeft.w !== width || this.eyeLeft.h !== height || this.eyeLeft.isFloat !== needFloatEyes) {
-        if (this.eyeLeft) { gl.deleteTexture(this.eyeLeft.tex); gl.deleteFramebuffer(this.eyeLeft.fb); }
-        if (this.eyeRight) { gl.deleteTexture(this.eyeRight.tex); gl.deleteFramebuffer(this.eyeRight.fb); }
-        this.eyeLeft = makeTarget(gl, width, height, needFloatEyes);
-        this.eyeRight = makeTarget(gl, width, height, needFloatEyes);
+        this.deleteTarget(this.eyeLeft);
+        this.deleteTarget(this.eyeRight);
+        this.eyeLeft = this.createTarget(width, height, needFloatEyes);
+        this.eyeRight = this.createTarget(width, height, needFloatEyes);
       }
       const asp = width / Math.max(height, 1);
       this.renderPass({ glslA, glslB, mix, uniforms: withEye(uniforms, -eyeSep * 0.5, asp), uniformsB: withEye(uniformsB, -eyeSep * 0.5, asp), post, outFb: this.eyeLeft.fb });
@@ -702,15 +900,63 @@ export class ShaderRenderer {
     });
   }
 
-  // Ultra-fast single-pass thumbnail generator
+  // Thumbnail generator with a fully isolated scratch pipeline.
+  //
+  // The thumbnail is rendered into a dedicated, reusable offscreen RGBA8 target
+  // at the requested thumbnail size and read back through a private 2D canvas.
+  // It never resizes the visible canvas, never reallocates its HDR drawing
+  // buffer / color space, and never touches this.w/this.h or targetA/targetB/
+  // bloomA/bloomB. Consequently a thumbnail refresh cannot leave the main
+  // preview at thumbnail dimensions, with HDR state flipped, or with the main
+  // scene targets replaced. The scratch target is a singleton keyed by size, so
+  // continuous gallery refreshes create at most one texture + framebuffer pair
+  // (recreated only when the requested size actually changes).
   renderThumbnail(glsl, uniforms, w = 224, h = 126) {
-    const prevW = this.w, prevH = this.h;
-    const prevCW = this.canvasW, prevCH = this.canvasH, prevHdr = this.canvasHdr;
-    this.resize(w, h, w, h, { canvasHdr: false });
-    this.drawScene(glsl, null, uniforms);
-    const dataUrl = this.canvas.toDataURL("image/jpeg", 0.84);
-    if (prevW > 0 && prevH > 0) this.resize(prevW, prevH, prevCW || prevW, prevCH || prevH, { canvasHdr: prevHdr });
-    return dataUrl;
+    const gl = this.gl;
+    const tw = Math.max(16, Math.min(1024, Math.round(Number(w) || 224)));
+    const th = Math.max(16, Math.min(1024, Math.round(Number(h) || 126)));
+
+    if (!this.thumbTarget || this.thumbTarget.w !== tw || this.thumbTarget.h !== th) {
+      this.deleteTarget(this.thumbTarget);
+      this.thumbTarget = this.createTarget(tw, th, false);
+      this.thumbCanvas = document.createElement("canvas");
+      this.thumbCanvas.width = tw;
+      this.thumbCanvas.height = th;
+      this.thumbCtx = this.thumbCanvas.getContext("2d", { willReadFrequently: true });
+      this.thumbImage = this.thumbCtx.createImageData(tw, th);
+      this.thumbRaw = new Uint8Array(tw * th * 4);
+    }
+
+    // Snapshot the GL binding/viewport the main pipeline left behind so the
+    // thumbnail pass restores them exactly (the next render() would rebind
+    // everything anyway, but keeping the context clean protects interleaved
+    // readback/export callers).
+    const prevFb = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    const prevVp = gl.getParameter(gl.VIEWPORT);
+
+    try {
+      this.drawScene(glsl, this.thumbTarget, uniforms);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.thumbTarget.fb);
+      gl.readPixels(0, 0, tw, th, gl.RGBA, gl.UNSIGNED_BYTE, this.thumbRaw);
+
+      // WebGL readPixels origin is bottom-left; ImageData/2D canvas is top-left.
+      const src = this.thumbRaw;
+      const dst = this.thumbImage.data;
+      const rowBytes = tw * 4;
+      for (let y = 0; y < th; y++) {
+        const srcOff = (th - 1 - y) * rowBytes;
+        dst.set(src.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+      }
+      this.thumbCtx.putImageData(this.thumbImage, 0, 0);
+      const dataUrl = this.thumbCanvas.toDataURL("image/jpeg", 0.84);
+      this.stats.thumbnailRenders++;
+      return dataUrl;
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFb || null);
+      gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+      gl.activeTexture(gl.TEXTURE0);
+    }
   }
 
   canPackYuv(w = this.canvas.width, h = this.canvas.height) {
@@ -730,16 +976,13 @@ export class ShaderRenderer {
     const pw = w / 2;
     const ph = (h * 3) / 2;
     if (!this.p010Target || this.p010Target.w !== pw || this.p010Target.h !== ph) {
-      if (this.p010Target) {
-        gl.deleteTexture(this.p010Target.tex);
-        gl.deleteFramebuffer(this.p010Target.fb);
-      }
-      const tex = gl.createTexture();
+      this.deleteTarget(this.p010Target);
+      const tex = this._createTexture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, pw, ph);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      const fb = gl.createFramebuffer();
+      const fb = this._createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       this.p010Target = { tex, fb, w: pw, h: ph };
@@ -789,18 +1032,18 @@ export class ShaderRenderer {
     if (!this.frameTex || this.frameTex.w !== w || this.frameTex.h !== h) {
       for (const t of [this.frameTex, this.packTarget]) {
         if (!t) continue;
-        gl.deleteTexture(t.tex);
-        if (t.fb) gl.deleteFramebuffer(t.fb);
+        this._deleteTexture(t.tex);
+        if (t.fb) this._deleteFramebuffer(t.fb);
       }
       const make = (tw, th, fb) => {
-        const tex = gl.createTexture();
+        const tex = this._createTexture();
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texStorage2D(gl.TEXTURE_2D, 1, fb ? gl.RGBA8 : gl.RGB8, tw, th);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         const t = { tex, w: tw, h: th };
         if (fb) {
-          t.fb = gl.createFramebuffer();
+          t.fb = this._createFramebuffer();
           gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb);
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
         }
@@ -835,5 +1078,34 @@ export class ShaderRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
     return buf;
+  }
+
+  // Release every GL object owned by this renderer (used by tests / teardown).
+  dispose() {
+    this.clearProgramCache();
+    for (const p of [this.blurProg, this.compProg, this.anaProg, this.yuvProg, this.p010Prog]) {
+      p?.destroy();
+    }
+    if (this.vert) this._deleteShader(this.vert);
+    this.deleteTarget(this.targetA);
+    this.deleteTarget(this.targetB);
+    this.deleteTarget(this.bloomA);
+    this.deleteTarget(this.bloomB);
+    this.deleteTarget(this.eyeLeft);
+    this.deleteTarget(this.eyeRight);
+    this.deleteTarget(this.hdrTarget);
+    this.deleteTarget(this.p010Target);
+    this.deleteTarget(this.thumbTarget);
+    if (this.frameTex) this._deleteTexture(this.frameTex.tex);
+    if (this.packTarget) {
+      this._deleteTexture(this.packTarget.tex);
+      this._deleteFramebuffer(this.packTarget.fb);
+    }
+    this.targetA = this.targetB = this.bloomA = this.bloomB = null;
+    this.eyeLeft = this.eyeRight = this.hdrTarget = this.p010Target = null;
+    this.thumbTarget = null;
+    this.frameTex = this.packTarget = null;
+    this.pinned.clear();
+    this.cache.clear();
   }
 }

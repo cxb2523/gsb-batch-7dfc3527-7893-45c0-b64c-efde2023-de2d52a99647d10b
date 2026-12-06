@@ -177,6 +177,11 @@ export class Studio extends EventTarget {
     this.scenes = generated;
     this.compileError = null;
     this.compileMs = check.compileMs;
+    // Release compiled programs that no longer belong to this scene set.
+    // Identical GLSL strings (palette/slider/uniform-only edits, or the same
+    // scene reappearing) stay in the cache and are reused by getProgram();
+    // only genuinely superseded programs are deleted.
+    this.renderer.retainPrograms(generated.map((s) => s.glsl));
     this.emit("shader", { ok: true, compileMs: check.compileMs, scenes: this.scenes });
     return true;
   }
