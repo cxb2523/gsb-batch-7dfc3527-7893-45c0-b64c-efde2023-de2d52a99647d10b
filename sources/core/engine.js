@@ -61,7 +61,7 @@ class Engine {
     $next;
 
     /**
-     * Stores the preloaded status of the assets.
+     * Stores the assets whose loading has been requested (ready or in progress).
      * @type {Set<string>}
      * @private
      */
@@ -196,6 +196,10 @@ class Engine {
 
         if (this.$stage instanceof Stage) {
 
+            this.$systemRender.clearTextures();
+
+            this.$preloaded.clear();
+
             this.$stage.onRemove();
         }
 
@@ -315,13 +319,16 @@ class Engine {
 
     /**
      * Checks if the engine has loaded the given asset.
+     *
+     * An asset whose loading is in progress is not considered loaded until it is ready.
      * @param {string} $asset The asset source.
      * @returns {boolean}
      * @public
      */
     hasAssetLoaded($asset) {
 
-        return this.$preloaded.has($asset) === true;
+        return this.$systemAudio.hasAssetLoaded($asset) === true
+        || this.$systemRender.hasAssetLoaded($asset) === true;
     }
 
     /**
@@ -357,7 +364,7 @@ class Engine {
 
         UTILS.deduplicate($preloadable.preloadables).forEach(($asset) => {
 
-            if (this.hasAssetLoaded($asset) === true) {
+            if (this.$preloaded.has($asset) === true) {
 
                 return;
             }

@@ -9,6 +9,22 @@ import {AABB, Actor, CONTEXT_TYPES, EVENT_TYPES, Mask, SHADER_PARAMETER_TYPES, S
 const $DATA_URL_IMAGE_PNG_BASE64_PIXEL_BLACK = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2NgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==';
 
 /**
+ * The 'loading' status of a texture cache entry.
+ * @type {'loading'}
+ * @constant
+ * @private
+ */
+const $STATUS_TEXTURE_LOADING = 'loading';
+
+/**
+ * The 'ready' status of a texture cache entry.
+ * @type {'ready'}
+ * @constant
+ * @private
+ */
+const $STATUS_TEXTURE_READY = 'ready';
+
+/**
  * Creates render systems.
  *
  * @example
@@ -26,6 +42,15 @@ const $DATA_URL_IMAGE_PNG_BASE64_PIXEL_BLACK = 'data:image/png;base64,iVBORw0KGg
  * system.tick($stage);
  */
 class SystemRender extends System {
+
+    /**
+     * @typedef {object} TypeDataTexture A texture cache entry.
+     * @property {number} $generation The cache generation at which the entry has been created.
+     * @property {Promise<WebGLTexture>} $promise The promise of the texture loading.
+     * @property {'loading' | 'ready'} $status The loading status of the texture.
+     * @property {WebGLTexture} $texture The texture (only when ready).
+     * @private
+     */
 
     /**
      * Stores the texture unit for the textures to preload.
@@ -63,7 +88,7 @@ class SystemRender extends System {
 
     /**
      * Stores the cache of the texture assets.
-     * @type {Map<string, WebGLTexture>}
+     * @type {Map<string, TypeDataTexture>}
      * @private
      */
     $cacheTextures;
@@ -102,6 +127,13 @@ class SystemRender extends System {
      * @private
      */
     $framing;
+
+    /**
+     * Stores the generation of the texture cache (incremented each time the cache is cleared).
+     * @type {number}
+     * @private
+     */
+    $generationTextures;
 
     /**
      * Stores the number of indices of the vertices positions of the sprites.
@@ -514,24 +546,61 @@ class SystemRender extends System {
      * Loads the texture from the given texture file content.
      * @param {Response} $content The texture file content.
      * @param {number} $unitTexture The target texture unit.
+     * @param {number} $generation The cache generation from which the loading has been requested.
      * @returns {Promise<WebGLTexture>}
      * @private
      */
-    $loadTexture($content, $unitTexture) {
+    $loadTexture($content, $unitTexture, $generation) {
 
-        const promise = new Promise(($resolve) => {
+        const promise = new Promise(($resolve, $reject) => {
 
             $content.blob()
             .then(($blob) => (createImageBitmap($blob)))
             .then(($textureBitmap) => {
 
+                if (this.$context instanceof WebGL2RenderingContext === false) {
+
+                    $textureBitmap.close();
+
+                    $resolve(undefined);
+
+                    return;
+                }
+
                 const texture = this.$createTexture($textureBitmap, $unitTexture);
 
                 $textureBitmap.close();
 
-                this.$cacheTextures.set($content.url, texture);
+                const entry = this.$cacheTextures.get($content.url);
+
+                if ($generation !== this.$generationTextures
+                || typeof entry === 'undefined'
+                || entry.$generation !== $generation) {
+
+                    this.$context.deleteTexture(texture);
+
+                    $resolve(texture);
+
+                    return;
+                }
+
+                entry.$status = $STATUS_TEXTURE_READY;
+                entry.$texture = texture;
 
                 $resolve(texture);
+            })
+            .catch(($error) => {
+
+                const entry = this.$cacheTextures.get($content.url);
+
+                if ($generation === this.$generationTextures
+                && typeof entry !== 'undefined'
+                && entry.$generation === $generation) {
+
+                    this.$cacheTextures.delete($content.url);
+                }
+
+                $reject($error);
             });
         });
 
@@ -570,10 +639,31 @@ class SystemRender extends System {
             return;
         }
 
-        this.$cacheTextures.set($texture, undefined);
+        const generation = this.$generationTextures;
 
-        fetch($texture)
-        .then(($content) => (this.$loadTexture($content, $unitTexture)));
+        const promise = fetch($texture)
+        .then(($content) => (this.$loadTexture($content, $unitTexture, generation)))
+        .catch(($error) => {
+
+            const entry = this.$cacheTextures.get($texture);
+
+            if (generation === this.$generationTextures
+            && typeof entry !== 'undefined'
+            && entry.$generation === generation) {
+
+                this.$cacheTextures.delete($texture);
+            }
+
+            throw $error;
+        });
+
+        this.$cacheTextures.set($texture, {
+
+            $generation: generation,
+            $promise: promise,
+            $status: $STATUS_TEXTURE_LOADING,
+            $texture: undefined
+        });
     }
 
     /**
@@ -763,10 +853,16 @@ class SystemRender extends System {
         this.$context.deleteTexture(this.$textureBlack);
         this.$context.deleteTexture(this.$texturePlaceholder);
 
-        this.$cacheTextures.forEach(($texture) => {
+        this.$cacheTextures.forEach(($entry) => {
 
-            this.$context.deleteTexture($texture);
+            if ($entry.$status === $STATUS_TEXTURE_READY) {
+
+                this.$context.deleteTexture($entry.$texture);
+            }
         });
+
+        this.$generationTextures += 1;
+        this.$cacheTextures.clear();
 
         this.$context.deleteShader(this.$shaderFragment);
         this.$context.deleteShader(this.$shaderVertex);
@@ -784,6 +880,32 @@ class SystemRender extends System {
     checkResized() {
 
         return this.$resized === true;
+    }
+
+    /**
+     * Clears the texture cache (sprite and mask textures) and deletes their WebGL textures.
+     *
+     * Pending loadings are invalidated: their textures are not written back to the cleared cache
+     * and their WebGL textures are deleted on completion.
+     * @public
+     */
+    clearTextures() {
+
+        if (this.$initiated === false) {
+
+            this.initiate();
+        }
+
+        this.$cacheTextures.forEach(($entry) => {
+
+            if ($entry.$status === $STATUS_TEXTURE_READY) {
+
+                this.$context.deleteTexture($entry.$texture);
+            }
+        });
+
+        this.$generationTextures += 1;
+        this.$cacheTextures.clear();
     }
 
     /**
@@ -836,6 +958,8 @@ class SystemRender extends System {
 
     /**
      * Checks if the system has loaded the given asset.
+     *
+     * A loading asset is not considered loaded until its texture is ready.
      * @param {string} $asset The asset source.
      * @returns {boolean}
      * @public
@@ -847,11 +971,15 @@ class SystemRender extends System {
             this.initiate();
         }
 
-        return this.$cacheTextures.has($asset) === true;
+        const entry = this.$cacheTextures.get($asset);
+
+        return typeof entry !== 'undefined' && entry.$status === $STATUS_TEXTURE_READY;
     }
 
     /**
      * Loads the texture from the given texture file content.
+     *
+     * An in-progress loading is reused so that the same texture source is requested only once.
      * @param {Response} $content The texture file content.
      * @returns {Promise<WebGLTexture>}
      * @public
@@ -863,21 +991,30 @@ class SystemRender extends System {
             this.initiate();
         }
 
-        if (this.$cacheTextures.has($content.url) === true) {
+        const entry = this.$cacheTextures.get($content.url);
 
-            const promise = new Promise(($resolve) => {
+        if (typeof entry !== 'undefined') {
 
-                const texture = this.$cacheTextures.get($content.url);
-
-                $resolve(texture);
-            });
-
-            return promise;
+            return entry.$promise;
         }
 
-        this.$cacheTextures.set($content.url, undefined);
+        const generation = this.$generationTextures;
 
-        return this.$loadTexture($content, this.$context.TEXTURE0 + SystemRender.UNIT_TEXTURE_0);
+        const promise = this.$loadTexture(
+            $content,
+            this.$context.TEXTURE0 + SystemRender.UNIT_TEXTURE_0,
+            generation
+        );
+
+        this.$cacheTextures.set($content.url, {
+
+            $generation: generation,
+            $promise: promise,
+            $status: $STATUS_TEXTURE_LOADING,
+            $texture: undefined
+        });
+
+        return promise;
     }
 
     /**
@@ -887,6 +1024,7 @@ class SystemRender extends System {
     onInitiate() {
 
         this.$cacheTextures = new Map();
+        this.$generationTextures = 0;
         this.$indices = 0;
         this.$locationsAttribute = new Map();
         this.$locationsUniform = new Map();
@@ -959,14 +1097,20 @@ class SystemRender extends System {
             let textureSprite = this.$texturePlaceholder;
             let textureMask = this.$textureBlack;
 
-            if (this.$cacheTextures.has($actor.sprite.texture) === true) {
+            const entrySprite = this.$cacheTextures.get($actor.sprite.texture);
 
-                textureSprite = this.$cacheTextures.get($actor.sprite.texture);
+            if (typeof entrySprite !== 'undefined'
+            && entrySprite.$status === $STATUS_TEXTURE_READY) {
+
+                textureSprite = entrySprite.$texture;
             }
 
-            if (this.$cacheTextures.has(mask.sprite.texture) === true) {
+            const entryMask = this.$cacheTextures.get(mask.sprite.texture);
 
-                textureMask = this.$cacheTextures.get(mask.sprite.texture);
+            if (typeof entryMask !== 'undefined'
+            && entryMask.$status === $STATUS_TEXTURE_READY) {
+
+                textureMask = entryMask.$texture;
             }
 
             this.$context.activeTexture(this.$context.TEXTURE0 + SystemRender.UNIT_TEXTURE_1);
