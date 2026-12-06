@@ -6,11 +6,12 @@
 
 import { decodePixels } from '../core/base64'
 import { ImagePipe } from '../core/editor'
-import type { PixelData } from '../core/pixel'
+import { isDeferred, type PixelData } from '../core/pixel'
 import type { RenderOptions, ImagePipeEventMap, Unsubscribe } from '../core/types'
 import { parseColor } from '../cpu/color'
 import { compositeDocument, hitTest } from './composite'
 import { PipeLayer } from './layer'
+import { layerCacheKey, publishLayerPixels, recallLayerPixels } from './pixel-cache'
 import { DOCUMENT_VERSION, serializeDocument } from './serialize'
 import type { DocumentOptions, LayerBounds, LayerRef, MoveDelta, SerializedDocument } from './types'
 
@@ -70,6 +71,19 @@ export class PipeDocument {
   /** @internal Use {@link document}. */
   static _create(canvas: CanvasState, layers: readonly PipeLayer[] = []): PipeDocument {
     return new PipeDocument(canvas, layers, { progress: new Set() }, new WeakMap())
+  }
+
+  /**
+   * @internal Like {@link PipeDocument._create}, but with a caller-supplied
+   * layer cache. `fromJSON` uses it to seed a restored document's cache with
+   * pixels rendered by the document it was serialized from.
+   */
+  static _withCache(
+    canvas: CanvasState,
+    layers: readonly PipeLayer[],
+    cache: LayerCache,
+  ): PipeDocument {
+    return new PipeDocument(canvas, layers, { progress: new Set() }, cache)
   }
 
   /** Canvas width in pixels. */
@@ -232,7 +246,21 @@ export class PipeDocument {
    * Defining `toJSON` also means `JSON.stringify(doc)` just works.
    */
   toJSON(): SerializedDocument {
-    return serializeDocument(this.#canvas, this.#layers)
+    // Serialize first: a deferred (flattened) source throws here, and a
+    // rejected save must not publish anything.
+    const data = serializeDocument(this.#canvas, this.#layers)
+    // Publish whatever pixels this document has already rendered, so a document
+    // restored from this JSON reuses them instead of re-running every layer.
+    const rendered: [string, PixelData][] = []
+    for (const layer of this.#layers) {
+      const pixels = this.#cache.get(layer.source)
+      const source = layer.source._source
+      if (pixels && !isDeferred(source)) {
+        rendered.push([layerCacheKey(source, JSON.stringify(layer.source.history().ops)), pixels])
+      }
+    }
+    publishLayerPixels(rendered)
+    return data
   }
 
   /**
@@ -334,21 +362,32 @@ export function fromJSON(data: SerializedDocument): PipeDocument {
   }
 
   const decoded = new Map<string, ImagePipe>()
+  const decodedPixels = new Map<string, PixelData>()
   for (const [id, source] of Object.entries(data.sources)) {
-    decoded.set(
-      id,
-      ImagePipe._create(decodePixels(source.width, source.height, source.data64, `source '${id}'`)),
-    )
+    const pixels = decodePixels(source.width, source.height, source.data64, `source '${id}'`)
+    decodedPixels.set(id, pixels)
+    decoded.set(id, ImagePipe._create(pixels))
   }
+
+  // Each layer keeps its own pipeline object, exactly as a live document
+  // does. The cache is seeded per pipeline from pixels the source document
+  // published at serialization, keyed by source content plus ops — so a
+  // restored layer whose content did not change finds its pixels again
+  // instead of re-running, while an edited layer misses and re-renders.
+  const cache: LayerCache = new WeakMap()
 
   const layers = data.layers.map((entry) => {
     const source = decoded.get(entry.source)
-    if (!source) {
+    const pixels = decodedPixels.get(entry.source)
+    if (!source || !pixels) {
       throw new Error(
         `imagepipe: a layer references source '${entry.source}', which is missing from the document's sources table`,
       )
     }
-    return PipeLayer._create(source.pipe(entry.ops), {
+    const pipeline = source.pipe(entry.ops)
+    const bridged = recallLayerPixels(layerCacheKey(pixels, JSON.stringify(entry.ops)))
+    if (bridged) cache.set(pipeline, bridged)
+    return PipeLayer._create(pipeline, {
       x: entry.x,
       y: entry.y,
       opacity: entry.opacity,
@@ -358,5 +397,5 @@ export function fromJSON(data: SerializedDocument): PipeDocument {
     })
   })
 
-  return PipeDocument._create(validateCanvas(data.canvas), layers)
+  return PipeDocument._withCache(validateCanvas(data.canvas), layers, cache)
 }

@@ -2,12 +2,14 @@
  * Document serialization: the version 2 envelope, the shared sources table,
  * round-trip fidelity, and version boundaries in both directions.
  */
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { ImagePipe } from '../src/core/editor'
+import { defineFilter } from '../src/core/filter'
+import type { PixelData } from '../src/core/pixel'
 import type { SerializedHistory } from '../src/core/types'
 import { document, fromJSON, layer } from '../src/layers'
 import type { SerializedDocument } from '../src/layers'
-import { gradientH, solid } from './helpers'
+import { gradientH, px, solid } from './helpers'
 
 const RED: [number, number, number, number] = [255, 0, 0, 255]
 
@@ -16,6 +18,15 @@ const image = (w = 4, h = 4, rgba = RED) => ImagePipe._create(solid(w, h, rgba))
 /** Force the data through real JSON, the way a consumer would store it. */
 const roundTrip = (doc: ReturnType<typeof document>): SerializedDocument =>
   JSON.parse(JSON.stringify(doc)) as SerializedDocument
+
+/**
+ * A no-op filter that records every kernel invocation — the honest way to
+ * assert that a restored layer's pipeline did or did not re-run.
+ */
+function counted(name: string) {
+  const fallback = vi.fn((pixels: PixelData) => pixels)
+  return { filter: defineFilter({ name, fallback }), calls: () => fallback.mock.calls.length }
+}
 
 describe('the envelope', () => {
   test('carries version 2, the canvas, sources and layers', () => {
@@ -192,5 +203,124 @@ describe('boundaries', () => {
     const outer = document({ width: 8, height: 8 }).add(layer(inner.flatten()).at(2, 2))
     const out = await outer.flatten()._render()
     expect([out.data[(2 * 8 + 2) * 4], out.data[(2 * 8 + 2) * 4 + 3]]).toEqual([255, 255])
+  })
+})
+
+describe('restore shares the layer pixel cache', () => {
+  test('two layers over one source, restored and moved, never re-run their pipelines', async () => {
+    const a = counted('restore-count-a')
+    const b = counted('restore-count-b')
+    const shared = image()
+    const doc = document({ width: 8, height: 8 })
+      .add(layer(shared.apply(a.filter())).at(0, 0).name('a'))
+      .add(layer(shared.apply(b.filter())).at(0, 4).name('b'))
+
+    // Render the original first, so its per-layer cache is warm — this is the
+    // document a user is editing when they save.
+    await doc.flatten()._render()
+
+    const restored = fromJSON(roundTrip(doc))
+    await restored.move('a', { dx: 1, dy: 1 }).flatten()._render()
+
+    expect([a.calls(), b.calls()]).toEqual([1, 1])
+  })
+
+  test('opacity, blend, reorder and hide are composite-only after a restore', async () => {
+    const a = counted('restore-cheap-a')
+    const b = counted('restore-cheap-b')
+    const shared = image()
+    const doc = document({ width: 8, height: 8 })
+      .add(layer(shared.apply(a.filter())).name('a'))
+      .add(layer(shared.apply(b.filter())).at(0, 4).name('b'))
+
+    const restored = fromJSON(roundTrip(doc))
+    await restored
+      .update('a', (l) => l.opacity(0.5))
+      .flatten()
+      ._render()
+    await restored
+      .update('a', (l) => l.blend('multiply'))
+      .flatten()
+      ._render()
+    await restored.reorder('a', 1).flatten()._render()
+    await restored
+      .update('a', (l) => l.visible(false))
+      .flatten()
+      ._render()
+
+    expect([a.calls(), b.calls()]).toEqual([1, 1])
+  })
+
+  test('editing one layer after a restore re-runs only that layer', async () => {
+    const a = counted('restore-edit-a')
+    const b = counted('restore-edit-b')
+    const shared = image()
+    const doc = document({ width: 8, height: 8 })
+      .add(layer(shared.apply(a.filter())).name('a'))
+      .add(layer(shared.apply(b.filter())).at(0, 4).name('b'))
+
+    await doc.flatten()._render()
+    const restored = fromJSON(roundTrip(doc))
+
+    const before = await restored.flatten()._render()
+    const edited = restored.update('a', (l) =>
+      layer(l.source.adjust({ brightness: 0.5 })).name('a'),
+    )
+    const after = await edited.flatten()._render()
+
+    expect(after.data).not.toEqual(before.data) // the edit took effect
+    expect(a.calls()).toBe(2) // the edited layer ran once more…
+    expect(b.calls()).toBe(1) // …and the untouched layer stayed cached
+  })
+
+  test('a saved document carries its rendered layers across the restore', async () => {
+    // Two layers over the same source but different ops, so neither a shared
+    // cache key nor identical pipelines could mask a re-run: only the
+    // published-pixels bridge can make both layers hit after the round trip.
+    const a = counted('restore-bridge-a')
+    const b = counted('restore-bridge-b')
+    const shared = image()
+    const doc = document({ width: 8, height: 8 })
+      .add(layer(shared.apply(a.filter())).at(0, 0).name('a'))
+      .add(
+        layer(shared.adjust({ brightness: 0.1 }).apply(b.filter()))
+          .at(0, 4)
+          .name('b'),
+      )
+
+    // Save the document a user is editing — its layers have already rendered.
+    await doc.flatten()._render()
+    expect([a.calls(), b.calls()]).toEqual([1, 1])
+
+    const restored = fromJSON(roundTrip(doc))
+    await restored.move('a', { dx: 1 }).flatten()._render()
+    expect([a.calls(), b.calls()]).toEqual([1, 1])
+  })
+
+  test('different edits on layers that share a source stay independent after restore', async () => {
+    const shared = image(4, 4, [10, 20, 30, 255])
+    const doc = document({ width: 8, height: 4, background: 'black' })
+      .add(layer(shared).at(0, 0).name('a'))
+      .add(layer(shared).at(4, 0).name('b'))
+
+    const restored = fromJSON(roundTrip(doc))
+    const edited = restored.update('a', (l) =>
+      layer(l.source.adjust({ brightness: 0.5 }))
+        .at(0, 0)
+        .name('a'),
+    )
+    const out = await edited.flatten()._render()
+
+    // The edited layer brightened; its neighbour, sharing the same source
+    // pixels, is byte-for-byte untouched.
+    const base = px(await restored.flatten()._render(), 5, 1)
+    expect(px(out, 1, 1)[0]).toBeGreaterThan(10)
+    expect(px(out, 5, 1)).toEqual(base)
+  })
+
+  test('a layer pointing at a missing source is rejected on restore', () => {
+    const json = document({ width: 4, height: 4 }).add(layer(image())).toJSON()
+    const broken = { ...json, sources: {} }
+    expect(() => fromJSON(broken)).toThrow(/missing from the document's sources table/)
   })
 })
