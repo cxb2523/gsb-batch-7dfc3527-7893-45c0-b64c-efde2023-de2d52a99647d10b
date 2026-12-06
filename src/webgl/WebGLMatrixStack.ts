@@ -326,6 +326,16 @@ export class GLWorldMatrixStack {
         this._worldMatrixStack.pop();
         return this; // 返回this，可用于链式操作
     }
+
+    /**
+     * 清空矩阵栈中的所有残留矩阵，只保留一个单位矩阵作为新的栈底。
+     * 用于渲染模式切换时，避免上一模式中未成对的 push/pop 或变换状态叠加到下一模式。
+     */
+    reset(): GLWorldMatrixStack {
+        this._worldMatrixStack.length = 0;
+        this._worldMatrixStack.push(new mat4().setIdentity());
+        return this;
+    }
     /** 将栈顶的矩阵重置为单位矩阵 */
     loadIdentity(): GLWorldMatrixStack {
         this.worldMatrix.setIdentity();

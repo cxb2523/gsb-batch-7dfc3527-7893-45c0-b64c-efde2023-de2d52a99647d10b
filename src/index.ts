@@ -50,8 +50,18 @@ Object.keys(demoApplicationsMapper).forEach((key) =>
     select.options.add(new Option(key, key)),
 );
 
+/** 当前正在运行的 Application，切换下拉框时先停止旧实例的动画循环，避免两个渲染循环同时操作同一个 canvas */
+let activeApp: Application | null = null;
+
 select.onchange = () => {
     const appName = select.value as demoApplicationNameType;
+    activeApp?.stop();
+    // need2d 的演示（如 CoordSystemApplication）会在 canvas 父容器中追加一个 2D 覆盖画布，
+    // 切换演示时将其移除，避免上一个演示最后一帧的 2D 文字残留在新演示画面上
+    const container = canvas.parentElement;
+    container
+        ?.querySelectorAll('canvas:not(#webgl)')
+        .forEach((overlay) => overlay.remove());
     const app: Application = new demoApplicationsMapper[appName](canvas);
     runApplication(app);
 };
@@ -62,14 +72,17 @@ const runApplication = (
     if (typeof app === 'function') {
         app = new app(canvas);
     }
+    activeApp = app;
     app.frameCallback = frameCallback;
     app.run();
 };
 
-runApplication(RotatingCubeApplication);
+// 本任务的目标演示为第7章 MeshBuilderApplication（颜色场景 / 多视口纹理场景切换）
+select.value = '第7章: MeshBuilderApplication';
+runApplication(MeshBuilderApplication);
+// runApplication(RotatingCubeApplication);
 // runApplication(AsyncLoadTestApplication);
 // runApplication(BasicWebGLApplication);
-// runApplication(MeshBuilderApplication);
 // runApplication(CoordSystemApplication);
 // runApplication(Q3BspApplication);
 // runApplication(Doom3Application);

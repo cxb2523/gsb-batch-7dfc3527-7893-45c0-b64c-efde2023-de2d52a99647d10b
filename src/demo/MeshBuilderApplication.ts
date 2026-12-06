@@ -27,12 +27,22 @@ export class MeshBuilderApplication extends CameraApplication {
     /** 使用EVertexLayout.SEPARATED存储顶点数据的基于颜色着色器的`GLMeshBuilder`对象 */
     builder2: GLMeshBuilder;
 
-    /** 使用`EVertexLayout.INTERLEAVED`存储顶点数据的基于纹理着色器的`GLMeshBuilder`对象 */
-    tbuilder0: GLMeshBuilder;
+    /**
+     * 使用`EVertexLayout.INTERLEAVED`存储顶点数据的基于纹理着色器的`GLMeshBuilder`对象。
+     * 纹理构建器在首次按 2 进入纹理场景时才创建，之后在 1/2 反复切换中复用，离开场景时不销毁。
+     */
+    tbuilder0: GLMeshBuilder | null = null;
     /** 使用`EVertexLayout.SEQUENCED`存储顶点数据的基于纹理着色器的`GLMeshBuilder`对象 */
-    tbuilder1: GLMeshBuilder;
+    tbuilder1: GLMeshBuilder | null = null;
     /** 使用`EVertexLayout.SEPARATED`存储顶点数据的基于纹理着色器的`GLMeshBuilder`对象 */
-    tbuilder2: GLMeshBuilder;
+    tbuilder2: GLMeshBuilder | null = null;
+    /**
+     * 纹理视口中绘制 RGB 坐标轴辅助线专用的颜色构建器。
+     * 坐标轴是带顶点颜色的线段，必须由颜色着色器 + POSITION|COLOR 布局的构建器绘制；
+     * 它属于纹理模式自己的资源集合，绝不复用颜色场景的 builder0/1/2，
+     * 从而保证每次绘制时构建器的顶点属性布局与当前绑定的着色器一致。
+     */
+    taxisBuilder: GLMeshBuilder | null = null;
 
     /** 用来更新旋转角度 */
     angle: number = 0;
@@ -57,7 +67,7 @@ export class MeshBuilderApplication extends CameraApplication {
         this.texture = GLTextureCache.instance.getMust('default');
         this.colorShader = GLProgramCache.instance.getMust('color');
         this.textureShader = GLProgramCache.instance.getMust('texture');
-        // 创建不同EVertexLayout的颜色着色器
+        // 创建不同EVertexLayout的颜色着色器（颜色场景启动时就需要，因此在构造函数中创建）
         this.builder0 = new GLMeshBuilder(
             this.gl,
             GLAttribState.POSITION_BIT | GLAttribState.COLOR_BIT,
@@ -79,7 +89,27 @@ export class MeshBuilderApplication extends CameraApplication {
             null,
             EVertexLayout.SEPARATED,
         );
-        // 创建不同EVertexLayout的纹理着色器
+        // 可以随便该行列数量，用于多视口渲染使用
+        this.coords = GLCoordSystem.makeViewportCoordSystems(
+            this.canvas.width,
+            this.canvas.height,
+            2,
+            3,
+        );
+        this.camera.z = 4; // 调整摄像机位置
+        // 初始化时指向页面1的绘图函数
+        this.currentDrawMethod = this.drawByMatrixWithColorShader;
+    }
+
+    /**
+     * 首次进入多视口纹理场景时才创建纹理模式的全部构建器，创建后一直复用。
+     * 离开纹理场景（按 1）时不销毁任何对象，切回颜色场景后颜色构建器仍可正常绘制。
+     */
+    private ensureTextureBuilders(): void {
+        if (this.tbuilder0 !== null) {
+            return;
+        }
+        // 创建不同EVertexLayout的纹理着色器构建器
         this.tbuilder0 = new GLMeshBuilder(
             this.gl,
             GLAttribState.POSITION_BIT | GLAttribState.TEXCOORD_BIT,
@@ -101,33 +131,37 @@ export class MeshBuilderApplication extends CameraApplication {
             this.texture.texture,
             EVertexLayout.SEPARATED,
         );
-        // 可以随便该行列数量，用于多视口渲染使用
-        this.coords = GLCoordSystem.makeViewportCoordSystems(
-            this.canvas.width,
-            this.canvas.height,
-            2,
-            3,
+        // 纹理视口内的坐标轴辅助线使用纹理模式私有的颜色构建器绘制
+        this.taxisBuilder = new GLMeshBuilder(
+            this.gl,
+            GLAttribState.POSITION_BIT | GLAttribState.COLOR_BIT,
+            this.colorShader,
+            null,
+            EVertexLayout.INTERLEAVED,
         );
-        this.camera.z = 4; // 调整摄像机位置
-        // 初始化时指向页面1的绘图函数
-        this.currentDrawMethod = this.drawByMatrixWithColorShader;
-        // BUG
-        // this.currentDrawMethod = this.drawByMultiViewportsWithTextureShader;
     }
 
-    /** 将`GLCoorSystem`中的`viewport`数据设置到`WebGL`上下文对象中 */
-    private setViewport(coord: GLCoordSystem): void {
-        // camera的setViewport方法内部会调用:
-        // 1、gl.viewport (x, y, width, height)方法
-        // 2、gl.scissor (x, y, width, height)方法
-        // 而在WebGLApplication的构造函数调用的GLHelper.setDefaultState方法已经开启了SCISSOR_TEST
-        // 因此可以进行视口大小的裁剪操作了，超出视口部分的内容都被裁剪掉了!!
-        this.camera.setViewport(
-            coord.viewport[0],
-            coord.viewport[1],
-            coord.viewport[2],
-            coord.viewport[3],
-        );
+    /**
+     * 将`GLCoordSystem`中的视口数据同时设置到 `gl.viewport` 与 `gl.scissor`。
+     * `GLHelper.setDefaultState` 已经开启了 `SCISSOR_TEST`，因此每个视口的清屏与绘制
+     * 都会被裁剪在自己的矩形范围内，不会再出现某个视口的 clear 清掉其它视口内容的问题。
+     */
+    private applyCoordViewport(coord: GLCoordSystem): void {
+        const v: number[] = coord.viewport;
+        this.camera.setViewport(v[0], v[1], v[2], v[3]);
+        this.gl.scissor(v[0], v[1], v[2], v[3]);
+    }
+
+    /** 恢复覆盖整个 canvas 的 viewport 与 scissor，避免沿用上一场景最后一个视口的裁剪范围 */
+    private applyFullViewport(): void {
+        this.camera.setViewport(0, 0, this.canvas.width, this.canvas.height);
+        this.gl.scissor(0, 0, this.canvas.width, this.canvas.height);
+    }
+
+    /** 切换渲染模式前清理上一模式残留的矩阵栈与裁剪状态 */
+    private resetModeState(): void {
+        this.matStack.reset();
+        this.applyFullViewport();
     }
 
     /** @override */
@@ -145,8 +179,9 @@ export class MeshBuilderApplication extends CameraApplication {
     }
 
     drawByMatrixWithColorShader(): void {
-        // 很重要，由于我们后续使用多视口渲染，因此必须要调用camera的setviewport方法
-        this.camera.setViewport(0, 0, this.canvas.width, this.canvas.height);
+        // 颜色场景独占整个 canvas：同时重置 viewport 与 scissor 为全屏，
+        // 保证从纹理多视口场景切回时不会残留最后一个视口的裁剪范围
+        this.applyFullViewport();
         // 使用cleartColor方法设置当前颜色缓冲区背景色是什么颜色
         this.gl.clearColor(0.8, 0.8, 0.8, 1);
         // 调用clear清屏操作
@@ -158,7 +193,7 @@ export class MeshBuilderApplication extends CameraApplication {
         // EVertexLayout.INTERLEAVED 顶点存储格式绘制绕z轴旋转的三角形
         this.matStack.pushMatrix();
         {
-            this.matStack.translate(new vec3([-1.5, 0, 0])); // 将坐标系左移1.5个单位（右移为正，左移为负)
+            this.matStack.translate(new vec3([-1.5, 0, 0])); // 将坐标系左移1.5个单位（右移为正，左移负为负)
             this.matStack.rotate(this.angle, vec3.forward); // 绕着Z轴每帧旋转this.angle数量，单位为度而不是弧度
             // 合成model-view-projection矩阵，存储到mat4的静态变量中，减少内存的重新分配
             mat4.product(
@@ -230,11 +265,18 @@ export class MeshBuilderApplication extends CameraApplication {
     }
 
     drawByMultiViewportsWithTextureShader(): void {
-        // 第一步，设置viewport
-        this.setViewport(this.coords[0]);
-        // 第二步，设置viewport的背景色（可选，如果你不想使用default深灰色的背景色）
-        this.gl.clearColor(0.0, 0, 0, 1);
-        // 第三步，将viewport设置为第二步设置的背景色（可选，如果你不想使用default深灰色的背景色）
+        // 纹理构建器在首次进入本场景时创建，之后复用
+        this.ensureTextureBuilders();
+        const tb0: GLMeshBuilder = this.tbuilder0!;
+        const tb1: GLMeshBuilder = this.tbuilder1!;
+        const axisBuilder: GLMeshBuilder = this.taxisBuilder!;
+
+        // 纹理场景同样会绘制三角形/四边形等2D形体，关闭背面剔除避免朝向翻转时被裁剪
+        this.gl.disable(this.gl.CULL_FACE);
+
+        // viewport0（左下）：INTERLEAVED 纹理构建器绘制绕 Z 轴旋转的纹理三角形
+        this.applyCoordViewport(this.coords[0]);
+        this.gl.clearColor(0.0, 0.0, 0.0, 1);
         this.gl.clear(this.gl.COLOR_BUFFER_BIT | this.gl.DEPTH_BUFFER_BIT);
         this.matStack.pushMatrix();
         {
@@ -244,47 +286,42 @@ export class MeshBuilderApplication extends CameraApplication {
                 this.matStack.modelViewMatrix,
                 mat4Adapter.m0,
             );
-            this.tbuilder0.begin(this.gl.TRIANGLES);
-            this.tbuilder0.texcoord(0, 0).vertex(-1, 0, 0);
-            this.tbuilder0.texcoord(1, 0).vertex(1, 0, 0);
-            this.tbuilder0.texcoord(0.5, 0.5).vertex(0, 1, 0);
-            this.tbuilder0.end(mat4Adapter.m0);
+            tb0.begin(this.gl.TRIANGLES);
+            tb0.texcoord(0, 0).vertex(-1, 0, 0);
+            tb0.texcoord(1, 0).vertex(1, 0, 0);
+            tb0.texcoord(0.5, 0.5).vertex(0, 1, 0);
+            tb0.end(mat4Adapter.m0);
             this.matStack.popMatrix();
-            DrawHelper.drawCoordSystem(
-                this.builder0,
-                mat4Adapter.m0,
-                EAxisType.NONE,
-                1.5,
-            );
+            // 坐标轴使用纹理模式私有的颜色构建器，保证 RGB 轴色且属性布局与颜色着色器匹配
+            DrawHelper.drawCoordSystem(axisBuilder, mat4Adapter.m0, EAxisType.NONE, 1.5);
         }
 
-        // 使用default深灰色的背景色，所以只使用第一步设置了viewport，忽略第二/第三步
-        this.setViewport(this.coords[1]);
+        // viewport1（左上）：SEQUENCED 纹理构建器绘制绕 Z 轴反向旋转的纹理四边形
+        this.applyCoordViewport(this.coords[1]);
+        this.gl.clearColor(0.18, 0.18, 0.18, 1);
+        this.gl.clear(this.gl.COLOR_BUFFER_BIT | this.gl.DEPTH_BUFFER_BIT);
         this.matStack.pushMatrix();
         {
-            this.tbuilder1.begin(this.gl.TRIANGLE_FAN);
+            tb1.begin(this.gl.TRIANGLE_FAN);
             this.matStack.rotate(-this.angle, vec3.forward);
             mat4.product(
                 this.camera.viewProjectionMatrix,
                 this.matStack.modelViewMatrix,
                 mat4Adapter.m0,
             );
-            this.tbuilder1.texcoord(0, 0).vertex(-1, -0.5, 0);
-            this.tbuilder1.texcoord(1, 0).vertex(1, -0.5, 0);
-            this.tbuilder1.texcoord(1, 1).vertex(1, 0.5, 0);
-            this.tbuilder1.texcoord(0, 1).vertex(-1, 0.5, 0);
-            this.tbuilder1.end(mat4Adapter.m0);
+            tb1.texcoord(0, 0).vertex(-1, -0.5, 0);
+            tb1.texcoord(1, 0).vertex(1, -0.5, 0);
+            tb1.texcoord(1, 1).vertex(1, 0.5, 0);
+            tb1.texcoord(0, 1).vertex(-1, 0.5, 0);
+            tb1.end(mat4Adapter.m0);
             this.matStack.popMatrix();
-            DrawHelper.drawCoordSystem(
-                this.builder0,
-                mat4Adapter.m0,
-                EAxisType.NONE,
-                1.5,
-            );
+            DrawHelper.drawCoordSystem(axisBuilder, mat4Adapter.m0, EAxisType.NONE, 1.5);
         }
 
-        // 在viewport2中绘制绕y轴旋转、使用cubeTexCoords的立方体
-        this.setViewport(this.coords[2]);
+        // viewport2（中下）：绕 Y 轴旋转、使用 cubeTexCoords 的纹理立方体
+        this.applyCoordViewport(this.coords[2]);
+        this.gl.clearColor(0.12, 0.12, 0.12, 1);
+        this.gl.clear(this.gl.COLOR_BUFFER_BIT | this.gl.DEPTH_BUFFER_BIT);
         this.matStack.pushMatrix();
         {
             this.matStack.rotate(this.angle, vec3.up);
@@ -293,24 +330,14 @@ export class MeshBuilderApplication extends CameraApplication {
                 this.matStack.modelViewMatrix,
                 mat4Adapter.m0,
             );
-            DrawHelper.drawTextureCubeBox(
-                this.tbuilder0,
-                mat4Adapter.m0,
-                0.5,
-                this.cubeTexCoords,
-            );
+            DrawHelper.drawTextureCubeBox(tb0, mat4Adapter.m0, 0.5, this.cubeTexCoords);
             this.matStack.popMatrix();
-            DrawHelper.drawCoordSystem(
-                this.builder0,
-                mat4Adapter.m0,
-                EAxisType.NONE,
-                1.5,
-            );
+            DrawHelper.drawCoordSystem(axisBuilder, mat4Adapter.m0, EAxisType.NONE, 1.5);
         }
 
-        // 在viewport3中绘制绕x轴旋转、使用cubeTexCoords的立方体
-        this.setViewport(this.coords[3]);
-        this.gl.clearColor(1.0, 1, 1, 1);
+        // viewport3（中上）：绕 X 轴旋转、使用 cubeTexCoords 的纹理立方体（白色背景）
+        this.applyCoordViewport(this.coords[3]);
+        this.gl.clearColor(1.0, 1.0, 1.0, 1);
         this.gl.clear(this.gl.COLOR_BUFFER_BIT | this.gl.DEPTH_BUFFER_BIT);
         this.matStack.pushMatrix();
         {
@@ -320,24 +347,14 @@ export class MeshBuilderApplication extends CameraApplication {
                 this.matStack.modelViewMatrix,
                 mat4Adapter.m0,
             );
-            DrawHelper.drawTextureCubeBox(
-                this.tbuilder1,
-                mat4Adapter.m0,
-                0.5,
-                this.cubeTexCoords,
-            );
+            DrawHelper.drawTextureCubeBox(tb1, mat4Adapter.m0, 0.5, this.cubeTexCoords);
             this.matStack.popMatrix();
-            DrawHelper.drawCoordSystem(
-                this.builder0,
-                mat4Adapter.m0,
-                EAxisType.NONE,
-                1.5,
-            );
+            DrawHelper.drawCoordSystem(axisBuilder, mat4Adapter.m0, EAxisType.NONE, 1.5);
         }
 
-        // 在viewport4中绘制绕z轴旋转、使用cubeTexCoords的立方体
-        this.setViewport(this.coords[4]);
-        this.gl.clearColor(0.0, 0, 0, 1);
+        // viewport4（右下）：绕 Z 轴旋转、使用 cubeTexCoords 的纹理立方体（黑色背景）
+        this.applyCoordViewport(this.coords[4]);
+        this.gl.clearColor(0.0, 0.0, 0.0, 1);
         this.gl.clear(this.gl.COLOR_BUFFER_BIT | this.gl.DEPTH_BUFFER_BIT);
         this.matStack.pushMatrix();
         {
@@ -347,23 +364,15 @@ export class MeshBuilderApplication extends CameraApplication {
                 this.matStack.modelViewMatrix,
                 mat4Adapter.m0,
             );
-            DrawHelper.drawTextureCubeBox(
-                this.tbuilder0,
-                mat4Adapter.m0,
-                0.5,
-                this.cubeTexCoords,
-            );
+            DrawHelper.drawTextureCubeBox(tb0, mat4Adapter.m0, 0.5, this.cubeTexCoords);
             this.matStack.popMatrix();
-            DrawHelper.drawCoordSystem(
-                this.builder0,
-                mat4Adapter.m0,
-                EAxisType.NONE,
-                1.5,
-            );
+            DrawHelper.drawCoordSystem(axisBuilder, mat4Adapter.m0, EAxisType.NONE, 1.5);
         }
 
-        // 在viewport5中绘制绕[1, 1, 1]轴旋转、使用默认贴图坐标的立方体
-        this.setViewport(this.coords[5]);
+        // viewport5（右上）：绕 [1,1,1] 轴旋转、使用默认贴图坐标的纹理立方体
+        this.applyCoordViewport(this.coords[5]);
+        this.gl.clearColor(0.18, 0.18, 0.18, 1);
+        this.gl.clear(this.gl.COLOR_BUFFER_BIT | this.gl.DEPTH_BUFFER_BIT);
         this.matStack.pushMatrix();
         {
             this.matStack.rotate(this.angle, new vec3([1, 1, 1]).normalize());
@@ -372,23 +381,28 @@ export class MeshBuilderApplication extends CameraApplication {
                 this.matStack.modelViewMatrix,
                 mat4Adapter.m0,
             );
-            DrawHelper.drawTextureCubeBox(this.tbuilder0, mat4Adapter.m0, 0.8);
+            DrawHelper.drawTextureCubeBox(tb0, mat4Adapter.m0, 0.8);
             this.matStack.popMatrix();
-            DrawHelper.drawCoordSystem(
-                this.builder0,
-                mat4Adapter.m0,
-                EAxisType.NONE,
-                1.5,
-            );
+            DrawHelper.drawCoordSystem(axisBuilder, mat4Adapter.m0, EAxisType.NONE, 1.5);
         }
+
+        // 恢复三角形背面剔除功能
+        this.gl.enable(this.gl.CULL_FACE);
     }
 
     onKeyPress(evt: CanvasKeyBoardEvent): void {
         super.onKeyPress(evt); // 调用基类方法，这样摄像机键盘事件全部有效了
         if (evt.key === '1') {
+            // 切换回颜色场景前，清空纹理模式可能残留的矩阵栈，并把 viewport/scissor 恢复全屏
+            this.resetModeState();
             // 将currentDrawMethod函数指针指向drawByMatrixWithColorShader方法
             this.currentDrawMethod = this.drawByMatrixWithColorShader;
         } else if (evt.key === '2') {
+            // 首次进入纹理场景时创建纹理构建器（已创建则直接复用）
+            this.ensureTextureBuilders();
+            // 切换前清空颜色场景残留的矩阵栈，并把 viewport/scissor 恢复全屏，
+            // 随后纹理绘制会为六个视口逐一重新设置各自的 viewport 与 scissor
+            this.resetModeState();
             // 将currentDrawMethod函数指针指向drawByMultiViewportsWithTextureShader方法
             this.currentDrawMethod = this.drawByMultiViewportsWithTextureShader;
         }
