@@ -358,4 +358,63 @@ describe("ItemCollection engine integration", () => {
         expect(engine.hitTest(at(0)).map((hit) => hit.key)).toEqual(["a"]);
         expect(engine.hitTest(at(10)).map((hit) => hit.key)).toEqual(["b"]);
     });
+
+    it("disconnects a replaced collection so it cannot drive the new registration's index", () => {
+        const clock = frames();
+        const { engine, applyDrawChanges } = createEngine();
+        const oldSource = seats(501);
+        const newSource = new ItemCollection<Seat>(
+            Array.from({ length: 501 }, (_, i) => ({ id: `n${i}`, x: 1000 + i * 10, y: 0, size: 1 })),
+            { keyOf: (item) => item.id },
+        );
+        engine.drawRect(oldSource, 2, { id: "live" });
+        engine.drawRect(newSource, 2, { id: "live" });
+        // Warm the replacement's spatial index before the old source changes.
+        expect(engine.hitTestFirst(at(1000))?.key).toBe("n0");
+
+        oldSource.update("0", { x: 1000 });
+        oldSource.insert({ id: "ghost", x: 1010, y: 0 });
+        oldSource.remove("1");
+
+        // The old collection no longer notifies, schedules frames, or leaks
+        // its items into the replacement's index.
+        expect(applyDrawChanges).not.toHaveBeenCalled();
+        expect(clock.callbacks.size).toBe(0);
+        expect(engine.hitTest(at(1000)).map((hit) => hit.key)).toEqual(["n0"]);
+        expect(engine.hitTest(at(1010)).map((hit) => hit.key)).toEqual(["n1"]);
+        expect(engine.hitTest(at(0))).toEqual([]);
+
+        // The new collection keeps driving its own index incrementally.
+        newSource.update("n0", { x: -500 });
+        expect(applyDrawChanges).toHaveBeenCalledTimes(1);
+        expect(engine.hitTestFirst(at(-500))?.key).toBe("n0");
+        expect(engine.hitTest(at(1000))).toEqual([]);
+    });
+
+    it("keeps the index aligned with the collection when a batch partially fails", () => {
+        frames();
+        const { engine } = createEngine();
+        const source = seats(501);
+        engine.drawRect(source);
+        // Warm the spatial index before the failing batch.
+        expect(engine.hitTestFirst(at(0))?.key).toBe("0");
+
+        expect(() =>
+            source.batch(() => {
+                source.update("0", { x: -10 });
+                source.insert({ id: "added", x: -20, y: 0 });
+                source.insert({ id: "0", x: 0, y: 0 }); // duplicate key: throws
+            }),
+        ).toThrow("duplicate key");
+
+        // The changes applied before the failure were still delivered in
+        // order; the failed insert never reached the index.
+        expect(source.size).toBe(502);
+        expect(engine.hitTest(at(0))).toEqual([]);
+        expect(engine.hitTestFirst(at(-10))?.key).toBe("0");
+        expect(engine.hitTestFirst(at(-20))?.key).toBe("added");
+        // The index stays consistent for later changes.
+        source.remove("added");
+        expect(engine.hitTest(at(-20))).toEqual([]);
+    });
 });
