@@ -368,6 +368,30 @@ race.start(), race.restart()
 race.opponents      // Array<CarInstance> AI-driven
 ```
 
+### AI controller lifecycle — one rule for every pose jump
+
+`AiDriver` (one per AI car, reachable as `car.ai.driver`) keeps state that is only valid for the
+pose it was computed at. Any path that moves a car without driving it there must reset that state
+in the same call, or the first tick after the jump applies the pre-jump plan to the new pose — the
+"steering and throttle frozen for half a second" artefact:
+
+| path | what it does |
+|---|---|
+| `_respawn(car)` (manual reset, AI `wantsRespawn`) | `d.resync()`, `d.hint = rec.t`; lap/`nextCp` untouched |
+| `teleportPlayer` / `teleportCar` | `d.resync()`, `d.hint = new t` |
+| `restart()` (also after `setMode`) | `d.reset()` then `d.resync()` |
+| `togglePause()` → resume | `d.resumeFromPause()` (does NOT zero the commands) |
+
+`resync()` clears commands, reaction filters, lateral offset, pass/defend commitment, mistake and
+stuck/off-track/wrong-way/flip timers, and slip/yaw caches, writes the cleared commands through to
+`veh.controls` (`physics.reset` does not), and arms `_planPending` so the next live tick plans
+immediately against the new pose. Learned pace state (`trim`, `steerTrim`, `yawCap`) survives, as
+that is race adaptation rather than pose state.
+`resumeFromPause()` only clears the stale yaw/filter references and re-arms the plan — the car did
+not move, so zeroing the controls would itself be the jump.
+While a car is held (`AiDriver.hold()`), the think clock must not advance: `hold()` pins `think`
+back to its per-driver stagger.
+
 ---
 
 ## 15. PostFxSystem — `src/render/`

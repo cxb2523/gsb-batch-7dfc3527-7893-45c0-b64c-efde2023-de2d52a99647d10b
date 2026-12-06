@@ -231,6 +231,7 @@ export class AiDriver {
   reset() {
     this.think = 0;
     this.thinkPhase = ((this.seed * 0.618) % 1) / T.THINK_HZ;
+    this._planPending = false;
     this.t = 0;
     this.s = 0;
     this.speed = 0;
@@ -247,8 +248,14 @@ export class AiDriver {
     this.passSide = 0;
     this.passTimer = 0;
     this.passTarget = null;
+    this._attacker = null;
+    this._attackerAge = 99;
+    this._lift = 0;
+    this._emergency = 0;
+    this.wallNear = 0;
     this.mistake = null;
     this.mistakeTimer = 0;
+    this._mistakeSign = 0;
     this.band = 0; // live rubber-band term
     this.trim = 1; // adaptive grip SAFETY trim (<= 1), see _adapt()
     this.steerTrim = 1; // adaptive steering gain, see _adapt()
@@ -256,6 +263,7 @@ export class AiDriver {
     this._crossFilt = 0;
     this._oscFilt = 0;
     this._prevErr = 0;
+    this._prevSteer = 0;
     this.stuckTimer = 0;
     this.offTrackTimer = 0;
     this.flippedTimer = 0;
@@ -267,26 +275,123 @@ export class AiDriver {
     this.yawCap = T.YAWCAP_START;
     this.brakeDemand = 0;
     this.targetSpeed = 0;
+    this.latUse = 0;
+    this.slip = 0;
+    this.slipFront = 0;
+    this.slipRear = 0;
+    this.balance = 0;
     this.stats = { respawns: 0, mistakes: 0, offTrack: 0, maxOffTrack: 0, passes: 0 };
   }
 
-  /** Called after a teleport/respawn so the reaction filters don't fight the new pose. */
+  /**
+   * Called after a respawn, a teleport, or any other jump of the car's pose.
+   *
+   * The contract is: after this returns, NOTHING the controller remembers about the old pose is
+   * still live. That means every time-continuous or pose-derived quantity — the reaction filters,
+   * the committed lateral offset, the overtaking/defending commitment, the mistake and recovery
+   * timers, the slip/yaw readings — is cleared, and the think clock is re-armed so the next plan
+   * is computed against the NEW pose (which is what stops the "wheel frozen for half a second"
+   * artefact: the old plan's steer command used to survive until the next think tick).
+   *
+   * It also writes the cleared commands through to `veh.controls`. `update()` only *damps* the
+   * vehicle controls toward the commands, and physics runs BEFORE the race tick, so leaving them
+   * alone meant the first physics step after a respawn still applied the pre-respawn lock and
+   * pedals to a car that had just been dropped onto the racing line.
+   *
+   * Deliberately NOT cleared: `trim` / `steerTrim` / `yawCap` (learned pace adaptation over the
+   * race, not pose state) and `age` (personality noise phase).
+   */
   resync() {
     this.hint = -1;
+    this.t = 0;
+    this.s = 0;
+    this.speed = 0;
+    this.lateral = 0;
+
+    // --- commands this controller owns -------------------------------------------------
     this.steerCmd = 0;
-    this.brakeCmd = 0;
     this.throttleCmd = 0;
+    this.brakeCmd = 0;
+    this.nosCmd = 0;
+    this.handbrakeCmd = 0;
+    this.mode = 'race';
+
+    // --- reaction / adaptation filters --------------------------------------------------
+    this.crossErr = 0;
+    this._crossFilt = 0;
+    this._oscFilt = 0;
+    this._prevErr = 0;
+    this._prevSteer = 0;
+
+    // --- line + racecraft commitment ----------------------------------------------------
+    this.offset = 0;
+    this.offsetTarget = 0;
+    this.passSide = 0;
+    this.passTimer = 0;
+    this.passTarget = null;
+    this._attacker = null;
+    this._attackerAge = 99;
+    this._lift = 0;
+    this._emergency = 0;
+    this.wallNear = 0;
+
+    // --- mistakes + recovery clocks -----------------------------------------------------
+    this.mistake = null;
+    this.mistakeTimer = 0;
+    this._mistakeSign = 0;
     this.stuckTimer = 0;
     this.offTrackTimer = 0;
     this.flippedTimer = 0;
     this.wrongWayTimer = 0;
     this.wantsRespawn = false;
-    this.passTimer = 0;
-    this.passSide = 0;
-    this.mistake = null;
-    this.offset = 0;
-    this.offsetTarget = 0;
-    const s = this.car.state;
+
+    // --- perception caches keyed to the old pose ----------------------------------------
+    this.slip = 0;
+    this.slipFront = 0;
+    this.slipRear = 0;
+    this.balance = 0;
+    this.yawRate = 0;
+    this.brakeDemand = 0;
+    this.targetSpeed = 0;
+    this.latUse = 0;
+
+    // Re-plan at the very start of the next live tick, against the NEW pose, then go back to the
+    // per-driver stagger. See `_planPending` in `update()`: `think` alone is not enough because
+    // it is decremented before the depth test, so `think = thinkPhase` would still wait a tick.
+    this.think = 0;
+    this._planPending = true;
+
+    const c = this.veh?.controls;
+    if (c) {
+      c.steer = 0;
+      c.throttle = 0;
+      c.brake = 0;
+      c.handbrake = 0;
+      c.nos = 0;
+    }
+    const s = this.car?.state;
+    if (s) this.prevFwd.set(0, 0, -1).applyQuaternion(s.quaternion);
+  }
+
+  /**
+   * Re-anchor the controller after the simulation has been stopped for a while.
+   *
+   * This is deliberately NOT `resync()`: the car did not move while paused, so the physical
+   * controls and the planned commands are still exactly what the car is doing, and zeroing them
+   * would snap the wheel and pedals on the first frame after unpausing — the very artefact this
+   * is here to avoid. What it clears is everything derived from a time-continuous signal that a
+   * pause makes meaningless: the measured yaw rate (its previous-heading reference has gone
+   * stale), the reaction filters (same reason), and the think clock, re-armed so the first plan
+   * after the pause runs immediately against the current pose instead of up to one tick later.
+   */
+  resumeFromPause() {
+    this.yawRate = 0;
+    this._oscFilt = 0;
+    this._crossFilt = 0;
+    this._prevErr = 0;
+    this.think = 0;
+    this._planPending = true;
+    const s = this.car?.state;
     if (s) this.prevFwd.set(0, 0, -1).applyQuaternion(s.quaternion);
   }
 
@@ -313,6 +418,7 @@ export class AiDriver {
 
     // Learned yaw ceiling. Only measured while composed and at the steering limit; otherwise it
     // creeps back up so a slow lap can never convince the driver the car cannot turn.
+    // This runs before the plan (as it always did) so `_plan` sees this tick's yawCap and band.
     const achieved = Math.abs(this.yawRate);
     const composed = this.mode === 'race' && Math.abs(this.slipRear ?? 0) < T.REAR_SLIP_OK * 1.5;
     if (composed && s.speed > 8 && Math.abs(this.steerCmd) > T.STEER_SATURATED) {
@@ -324,13 +430,25 @@ export class AiDriver {
 
     this._updateRubberBand(dt, rubberGap, rubberEnabled);
 
-    this.think -= dt;
-    if (this.think <= 0) {
-      this.think += 1 / T.THINK_HZ;
+    if (this._planPending) {
+      // Re-planned from `resync()` / `resumeFromPause()`: run the plan this instant, so the
+      // commands the tick applies below are computed against the current pose, not a stale one.
+      this._planPending = false;
+      this.think = this.thinkPhase;
       this._plan(traffic);
+    } else {
+      this.think -= dt;
+      if (this.think <= 0) {
+        this.think += 1 / T.THINK_HZ;
+        this._plan(traffic);
+      }
     }
 
     // ---- 4. ACT — smooth the planned controls onto the vehicle every tick ----
+    // `resync()` writes the cleared commands through to the controls, so after a respawn this
+    // damps the (already zeroed) control value toward the fresh plan — the old lock cannot
+    // survive the plan period. After a pause the controls are untouched (the car did not move),
+    // so this continues smoothly from exactly where the simulation stopped.
     const c = this.veh.controls;
     const rate = 1 / Math.max(this.reaction, 0.02);
     c.steer = damp(c.steer, this.steerCmd, rate * 1.6, dt);
@@ -340,7 +458,15 @@ export class AiDriver {
     c.nos = this.nosCmd;
   }
 
-  /** Freeze the car (countdown, finished, penalty). */
+  /**
+   * Freeze the car (countdown, finished, penalty).
+   *
+   * The brain is not merely idle here — it is stopped. The think clock is pinned back to its
+   * stagger instead of accumulating while the car is held, so releasing the car plans on the
+   * first live tick rather than bursting through several plans to catch up. The commands are
+   * written through to the controls for the same reason `resync()` does: physics runs ahead of
+   * the race tick, so a stale plan would otherwise drive one more tick.
+   */
   hold(dt, brake = 1) {
     const c = this.veh.controls;
     c.throttle = 0;
@@ -351,8 +477,10 @@ export class AiDriver {
     this.steerCmd = 0;
     this.throttleCmd = 0;
     this.brakeCmd = brake;
-    const s = this.car.state;
-    if (s) this.prevFwd.set(0, 0, -1).applyQuaternion(s.quaternion);
+    this.nosCmd = 0;
+    this.handbrakeCmd = 0;
+    this.think = this.thinkPhase; // do not bank thinking time while held
+    this.prevFwd.set(0, 0, -1).applyQuaternion(this.car.state.quaternion);
   }
 
   // ==================================================================== planning

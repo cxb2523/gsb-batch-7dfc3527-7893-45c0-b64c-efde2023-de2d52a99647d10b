@@ -10,6 +10,7 @@
  *   node tools/racetest.mjs --test probe    # one short run, prints track + pace figures
  *   node tools/racetest.mjs --test race     # full 8-car, 3-lap race
  *   node tools/racetest.mjs --test cheat    # checkpoint-validation hole test
+ *   node tools/racetest.mjs --test respawn  # AI controller reset across respawn/pause/resume
  *   node tools/racetest.mjs --test solo     # AI laps with no player driving
  *   node tools/racetest.mjs --test skill    # A/B: does skill actually change pace?
  *   node tools/racetest.mjs --laps 3 --scale 6 --headed
@@ -94,6 +95,10 @@ const MONITOR_SRC = `(() => {
       flipped: 0, flipStreak: 0, maxFlipStreak: 0,
       stuck: 0, stuckStreak: 0, maxStuckStreak: 0,
       topSpeed: 0, jumps: 0,
+      // Post-respawn recovery: reset when this car respawns, measured only after it. A car that
+      // loses the plot AFTER being placed back on the racing line is a controller failure.
+      postRespawn: false, postRespawnOffStreak: 0, postRespawnMaxOffStreak: 0,
+      postRespawnStuck: 0, postRespawnMaxStuckStreak: 0, respawns: 0,
     })),
   };
   const proj = track.constructor.makeProjection ? track.constructor.makeProjection() : null;
@@ -101,6 +106,22 @@ const MONITOR_SRC = `(() => {
   const unsub = [];
   for (const ev of ['race:start','race:finish','lap:complete','race:cut','race:respawn','race:countdown','checkpoint','race:sector']) {
     unsub.push(ctx.bus.on(ev, (p) => {
+      if (ev === 'race:respawn' && p && p.car) {
+        // Mark this car as in its post-respawn window (cleared after a clean 3 s on track).
+        const i = cars.indexOf(p.car);
+        if (i >= 0) {
+          const m = M.cars[i];
+          m.respawns++;
+          m.postRespawn = true;
+
+          m.postRespawnOffStreak = 0;
+          m.postRespawnMaxOffStreak = 0;
+          m.postRespawnStuck = 0;
+          m.postRespawnMaxStuckStreak = 0;
+          m._postRespawnAt = race.time;
+          m._postRespawnClean = 0;
+        }
+      }
       if (M.events.length < 4000) M.events.push({
         ev, t: +race.time.toFixed(3),
         car: p && p.car ? (p.car.driverName || p.car.def.name) : undefined,
@@ -138,8 +159,19 @@ const MONITOR_SRC = `(() => {
       m.topSpeed = Math.max(m.topSpeed, s.speedKmh);
       if (racing) {
         if (off) { m.offTrack += dt; m.offStreak += dt; m.maxOffStreak = Math.max(m.maxOffStreak, m.offStreak); } else m.offStreak = 0;
+        if (m.postRespawn) {
+          if (off) { m.postRespawnOffStreak += dt; m.postRespawnMaxOffStreak = Math.max(m.postRespawnMaxOffStreak, m.postRespawnOffStreak); }
+          else m.postRespawnOffStreak = 0;
+        }
         if (flipped) { m.flipped += dt; m.flipStreak += dt; m.maxFlipStreak = Math.max(m.maxFlipStreak, m.flipStreak); } else m.flipStreak = 0;
         if (stuck) { m.stuck += dt; m.stuckStreak += dt; m.maxStuckStreak = Math.max(m.maxStuckStreak, m.stuckStreak); } else m.stuckStreak = 0;
+        if (m.postRespawn) {
+          if (stuck) { m.postRespawnStuck += dt; m.postRespawnMaxStuckStreak = Math.max(m.postRespawnMaxStuckStreak, m.postRespawnStuck); }
+          // The window stays open until the car has been clean for 3 s, capped at 10 s so a
+          // genuine post-respawn incident is seen but ordinary racing later in the race is not.
+          if (!off && !stuck) m._postRespawnClean = (m._postRespawnClean ?? 0) + dt;
+          if ((m._postRespawnClean ?? 0) > 3 || race.time - (m._postRespawnAt ?? race.time) > 10) m.postRespawn = false;
+        }
       }
     }
     if (!racing || race.time < 4) return;
@@ -159,6 +191,32 @@ const MONITOR_SRC = `(() => {
     }
     if (worst > 0) {
       M.mismatch++;
+      // Capture the contested pair with the evidence needed to classify it: if the reported leader
+      // is already finished, standings is ordering by flag order on purpose and the independent
+      // arc metric cannot agree — that is a post-finish artefact, not a standings bug.
+      if (M.mismatchDetail == null) {
+        let bad = null;
+        for (let k = 0; k + 1 < reportedOrder.length && !bad; k++) {
+          const a = byArc.get(reportedOrder[k]);
+          const b = byArc.get(reportedOrder[k + 1]);
+          if (a !== undefined && b !== undefined && a < b - TOL) bad = k;
+        }
+        if (bad != null) {
+          const ca = reportedOrder[bad];
+          const cb = reportedOrder[bad + 1];
+          const ra = race.rules.record(ca);
+          const rb = race.rules.record(cb);
+          M.mismatchDetail = {
+            t: +race.time.toFixed(2),
+            phase: race.phase,
+            pair: [ca.driverName || ca.def.name, cb.driverName || cb.def.name],
+            arcA: byArc.get(ca), arcB: byArc.get(cb),
+            lapA: ra.lap, lapB: rb.lap, tA: +ra.t.toFixed(4), tB: +rb.t.toFixed(4),
+            finA: ra.finished, finB: rb.finished,
+            respawnDelta: (ra.respawns || 0) - (rb.respawns || 0),
+          };
+        }
+      }
       if (worst > M.mismatchWorst) {
         M.mismatchWorst = worst;
         M.mismatchExample = { t: +race.time.toFixed(2), expected: order.map(o => M.cars[o.i].name), reported: race.standings.map(s => s.name) };
@@ -207,11 +265,15 @@ async function readMonitor(page) {
       mismatch: M.mismatch,
       mismatchWorst: M.mismatchWorst,
       mismatchExample: M.mismatchExample,
+      mismatchDetail: M.mismatchDetail,
       overlapEpisodes: M.overlapEpisodes,
       minSeparation: M.minSeparation,
       minPlayerGap: M.minPlayerGap,
       frames: M.frames,
       events: M.events,
+      postRespawnOffWorst: M.cars.reduce((w, c) => Math.max(w, c.postRespawnMaxOffStreak || 0), 0),
+      postRespawnStuckWorst: M.cars.reduce((w, c) => Math.max(w, c.postRespawnMaxStuckStreak || 0), 0),
+      respawnCount: M.cars.reduce((a, c) => a + (c.respawns || 0), 0),
       cars: M.cars.map((c) => ({ ...c })),
     };
   });
@@ -522,6 +584,7 @@ async function testRace(page) {
   const misPct = (100 * monitor.mismatch) / Math.max(monitor.frames, 1);
   check(misPct < 0.2, 'getPosition matches an independent progress order',
     `${monitor.mismatch}/${monitor.frames} samples (${misPct.toFixed(3)}%)` +
+      (monitor.mismatchDetail ? ` first: ${JSON.stringify(monitor.mismatchDetail)}` : '') +
       (monitor.mismatchExample ? ` e.g. ${JSON.stringify(monitor.mismatchExample).slice(0, 160)}` : ''));
   check(spread > 0.4 && spread < mean * 0.40, 'best laps vary like drivers, not like robots', `spread ${spread.toFixed(1)}s on a ${mean.toFixed(0)}s lap`);
 
@@ -540,6 +603,20 @@ async function testRace(page) {
   const rho = spearman(skills, places);
   log(`skill vs finishing position: Spearman rho = ${rho.toFixed(2)} (want strongly negative)`);
   check(rho < -0.45, 'faster drivers finish ahead', `rho ${rho.toFixed(2)}`);
+
+  // A car that loses the plot *after* a respawn is the failure this lane is about: the respawn
+  // puts it back on the racing line, so any long off-track or stuck spell logged afterwards is
+  // the controller failing to re-sync, not a genuine accident. Count episodes per car and check
+  // the ones that follow a respawn are short. (Accidents BEFORE a respawn are normal racing.)
+  const respawnOff = monitor.respawnCount ?? 0;
+  const offWindow = monitor.postRespawnOffWorst ?? 0;
+  const stuckWindow = monitor.postRespawnStuckWorst ?? 0;
+  log(`post-respawn recovery: ${respawnOff} respawn(s); worst off-track streak ${offWindow.toFixed(2)}s, worst stuck ${stuckWindow.toFixed(2)}s`);
+  check(offWindow < 4.0, 'no car runs far off the track for long after a respawn',
+    `${offWindow.toFixed(2)}s worst streak after a respawn`);
+  check(stuckWindow < 4.0, 'no car sits stuck for long after a respawn',
+    `${stuckWindow.toFixed(2)}s worst stuck after a respawn`);
+
   return { monitor, snap };
 }
 
@@ -582,6 +659,292 @@ async function testCheat(page) {
   }
   await page.evaluate(() => window.__NFT.timeScale(1));
   check(ok, 'the same car still scores a lap once it drives the whole circuit');
+}
+
+async function testRespawn(page) {
+  console.log('\n=== RESPAWN / PAUSE CONTROLLER RESET: does an AI come back in control? ===');
+  await ready(page, 'respawn setup');
+
+  // Let a real race run long enough that the field is up to speed and swapping places.
+  await evalSafe(page, () => {
+    const race = window.__NFT.ctx.race;
+    race.setMode('circuit');
+    race.setAutopilot(true);
+    race.restart();
+    race.totalLaps = 3;
+    window.__NFT.drive(null);
+  });
+  await page.evaluate(() => window.__NFT.timeScale(6));
+  await page.waitForFunction(
+    () => {
+      const r = window.__NFT.ctx.race;
+      return r.phase === 'racing' && r.time > 20;
+    },
+    null,
+    { timeout: 180000, polling: 250 }
+  );
+  await page.evaluate(() => window.__NFT.timeScale(1));
+
+  // ---- 1. respawn at speed, mid-corner, and measure the first 0.5 s of race time ----------
+  const respawn = await page.evaluate(async () => {
+    const ctx = window.__NFT.ctx;
+    const race = ctx.race;
+    const track = ctx.world.track;
+    const player = ctx.cars.player;
+
+    // Give the victim a large steering demand by putting it in the tightest corner of the
+    // circuit at racing speed, and let it settle there for half a second.
+    let tCorner = 0;
+    let bestK = -1;
+    for (let i = 0; i < 600; i++) {
+      const t = i / 600;
+      const k = Math.abs(track.racingLine.curvatureAt(t));
+      if (k > bestK) {
+        bestK = k;
+        tCorner = t;
+      }
+    }
+    let victim = null;
+    for (const c of ctx.cars.instances) {
+      if (c !== player) {
+        victim = c;
+        break;
+      }
+    }
+    const veh = ctx.physics.get(victim);
+    const drv = victim.ai.driver;
+
+    race.teleportCar(victim, tCorner, 0, 120);
+    await new Promise((res) => {
+      let n = 0;
+      const tick = () => (++n >= 45 ? res() : requestAnimationFrame(tick));
+      requestAnimationFrame(tick);
+    });
+
+    const rec = race.rules.record(victim);
+    const before = {
+      lap: rec.lap,
+      nextCp: rec.nextCp,
+      t: rec.t,
+      steer: veh.controls.steer,
+      throttle: veh.controls.throttle,
+      brake: veh.controls.brake,
+      cmdSteer: drv.steerCmd,
+    };
+
+    // Gameplay respawn (the same path the AI's own wantsRespawn and the player's reset use).
+    race._respawn(victim, 'test');
+
+    const after = {
+      lap: rec.lap,
+      nextCp: rec.nextCp,
+      t: rec.t,
+      cSteer: veh.controls.steer,
+      cThrottle: veh.controls.throttle,
+      cBrake: veh.controls.brake,
+      cmdSteer: drv.steerCmd,
+      offset: drv.offset,
+      passTimer: drv.passTimer,
+      mistake: drv.mistake,
+      mistakeTimer: drv.mistakeTimer,
+      stuckTimer: drv.stuckTimer,
+    };
+
+    // Sample every animation frame for the first 0.5 s of RACE time after the respawn.
+    const samples = [];
+    const t0 = race.time;
+    const p0 = performance.now();
+    await new Promise((res) => {
+      const tick = () => {
+        const s = victim.state;
+        const p = track.project(s.position, -1);
+        samples.push({
+          rt: race.time - t0,
+          wall: (performance.now() - p0) / 1000,
+          steer: s.steer,
+          throttle: s.throttle,
+          brake: s.brake,
+          cSteer: veh.controls.steer,
+          cThrottle: veh.controls.throttle,
+          cBrake: veh.controls.brake,
+          cmdSteer: drv.steerCmd,
+          mode: drv.mode,
+          lap: rec.lap,
+          nextCp: rec.nextCp,
+          t: p.t,
+        });
+        if (race.time - t0 > 0.5 && performance.now() - p0 > 250) return res();
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+    return { victim: victim.driverName, before, after, samples };
+  });
+
+  const { before, after, samples } = respawn;
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+
+  log(`respawn victim ${respawn.victim}: before steer=${before.steer.toFixed(2)} cmd=${before.cmdSteer.toFixed(2)} t=${before.t.toFixed(4)} lap=${before.lap} cp=${before.nextCp}`);
+  log(`immediately after: controls steer=${after.cSteer.toFixed(2)} thr=${after.cThrottle.toFixed(2)} cmdSteer=${after.cmdSteer.toFixed(2)} offset=${after.offset.toFixed(2)} passTimer=${after.passTimer.toFixed(2)}`);
+
+  check(after.lap === before.lap && after.nextCp === before.nextCp,
+    'respawn did not advance lap or nextCp',
+    `lap ${before.lap}->${after.lap}, nextCp ${before.nextCp}->${after.nextCp}`);
+  check(Math.abs(after.t - before.t) < 1e-6 || Math.abs(after.t - before.t) < 0.002,
+    'respawn keeps the same arc position (no free progress)', `t ${before.t.toFixed(5)} -> ${after.t.toFixed(5)}`);
+  check(Math.abs(after.cSteer) < 0.05 && Math.abs(after.cmdSteer) < 0.05,
+    'controller state is zeroed on respawn', `controls steer ${after.cSteer.toFixed(3)}, cmd ${after.cmdSteer.toFixed(3)}`);
+  check(after.offset === 0 && after.passTimer === 0 && after.mistake === null && after.mistakeTimer === 0 && after.stuckTimer === 0,
+    'lateral offset, pass commitment, mistake and stuck timers cleared',
+    `offset ${after.offset}, passTimer ${after.passTimer}, mistake ${after.mistake}, stuck ${after.stuckTimer}`);
+
+  // Recovery window: every sample in the first 0.5 s must use a sane steer/throttle. "Sane" is
+  // deliberately loose — the car is re-accelerating from a 13 m/s respawn — but it rejects the
+  // frozen-lock and stuck-pedal failure the bug produced.
+  const MAX_STEER = 0.95; // the AI's own racing cap (T.STEER_MAX)
+  const worstSteer = Math.max(...samples.map((s) => Math.abs(s.cSteer)));
+  const worstThrottle = Math.max(...samples.map((s) => s.cThrottle));
+  const maxCmd = Math.max(...samples.map((s) => Math.abs(s.cmdSteer)));
+  const maxMode = samples.reduce((w, s) => (s.mode === 'recover' || s.mode === 'spin' ? w + 1 : w), 0);
+  log(`0.5 s window: ${samples.length} samples, max |control steer| ${worstSteer.toFixed(2)}, max cmd |steer| ${maxCmd.toFixed(2)}, max throttle ${worstThrottle.toFixed(2)}, recover/spin samples ${maxMode}`);
+  check(samples.every((s) => Math.abs(s.cSteer) <= MAX_STEER),
+    'steering stays inside the controller cap through the 0.5 s window', `max ${worstSteer.toFixed(2)}`);
+  check(samples.every((s) => Math.abs(s.cmdSteer) <= MAX_STEER),
+    'steer command stays inside the controller cap through the 0.5 s window', `max ${maxCmd.toFixed(2)}`);
+  // The failure the bug produced was the OLD command — and with it the vehicle control — surviving
+  // into the first frames after the respawn. Measured directly: the first recorded frame must
+  // already be near zero steering, not the pre-respawn lock.
+  const firstFrames = samples.filter((s) => s.rt <= 0.1 || s.wall <= 0.05);
+  const maxEarlyControl = Math.max(...firstFrames.map((s) => Math.abs(s.cSteer)));
+  log(`first frames: ${firstFrames.length} samples, max |control steer| ${maxEarlyControl.toFixed(2)} (pre-respawn ${before.steer.toFixed(2)})`);
+  check(maxEarlyControl < 0.3,
+    'the pre-respawn steering does not survive into the first frames',
+    `max early |control steer| ${maxEarlyControl.toFixed(2)}, pre-respawn ${before.steer.toFixed(2)}`);
+  // The controller must actually be driving the car again, not leaving the plan frozen: the plan
+  // must have refreshed and the controls must have moved toward it within the window.
+  const cmdMoved = samples.some((s) => Math.abs(s.cmdSteer) > 0.02);
+  check(cmdMoved, 'the controller re-planned after the respawn (command is live again)',
+    `max |cmdSteer| ${maxCmd.toFixed(2)}`);
+  check(last.steer !== first.steer || Math.abs(last.cmdSteer) > 0.02,
+    'steering is not frozen for the whole window',
+    `steer ${first.steer.toFixed(2)} -> ${last.steer.toFixed(2)}`);
+
+  // ---- 2. pause during a big steering demand, resume, and measure the first frames ---------
+  const pause = await page.evaluate(async () => {
+    const ctx = window.__NFT.ctx;
+    const race = ctx.race;
+    const track = ctx.world.track;
+    const player = ctx.cars.player;
+    let victim = null;
+    for (const c of ctx.cars.instances) {
+      if (c !== player) {
+        victim = c;
+        break;
+      }
+    }
+    const veh = ctx.physics.get(victim);
+    const drv = victim.ai.driver;
+    let tCorner = 0;
+    let bestK = -1;
+    for (let i = 0; i < 600; i++) {
+      const t = i / 600;
+      const k = Math.abs(track.racingLine.curvatureAt(t));
+      if (k > bestK) {
+        bestK = k;
+        tCorner = t;
+      }
+    }
+    // Park it in the corner with a big lock so a "zeroed on resume" would be obvious.
+    race.teleportCar(victim, tCorner, 0, 90);
+    await new Promise((res) => {
+      let n = 0;
+      const tick = () => (++n >= 30 ? res() : requestAnimationFrame(tick));
+      requestAnimationFrame(tick);
+    });
+
+    const pre = {
+      steer: veh.controls.steer,
+      throttle: veh.controls.throttle,
+      cSteer: veh.controls.steer,
+      cThrottle: veh.controls.throttle,
+      cmdSteer: drv.steerCmd,
+      think: drv.think,
+    };
+
+    // Wall-clock pause: the simulation is frozen, so `race.time` does not move, and the AI must
+    // not have banked any thinking time either.
+    race.togglePause();
+    await new Promise((r) => setTimeout(r, 1800));
+    const paused = {
+      steer: veh.controls.steer,
+      throttle: veh.controls.throttle,
+      cSteer: veh.controls.steer,
+      cThrottle: veh.controls.throttle,
+      cmdSteer: drv.steerCmd,
+      think: drv.think,
+    };
+    race.togglePause();
+
+    const res = [];
+    const p0 = performance.now();
+    await new Promise((resolve) => {
+      const tick = () => {
+        const s = victim.state;
+        res.push({
+          wall: (performance.now() - p0) / 1000,
+          rt: race.time,
+          steer: s.steer,
+          throttle: s.throttle,
+          brake: s.brake,
+          cSteer: veh.controls.steer,
+          cThrottle: veh.controls.throttle,
+          cmdSteer: drv.steerCmd,
+        });
+        if (performance.now() - p0 > 500) return resolve();
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+    return { pre, paused, res };
+  });
+
+  const { pre, paused, res } = pause;
+  log(`pause: pre steer=${pre.steer.toFixed(2)} cmd=${pre.cmdSteer.toFixed(2)} think=${pre.think.toFixed(4)}; paused think=${paused.think.toFixed(4)}`);
+  check(Math.abs(paused.cmdSteer - pre.cmdSteer) < 1e-6 && Math.abs(paused.cSteer - pre.cSteer) < 1e-6,
+    'pause does not move the controller or the car',
+    `cmd ${pre.cmdSteer.toFixed(3)}->${paused.cmdSteer.toFixed(3)}, control ${pre.cSteer.toFixed(3)}->${paused.cSteer.toFixed(3)}`);
+  // Think clock must not advance while paused. Allow the one tick of plan scheduling that
+  // re-arms it on resume, hence the small tolerance rather than exactly equal.
+  check(Math.abs(paused.think - pre.think) < 1 / 20,
+    'the AI think clock does not advance while paused',
+    `think ${pre.think.toFixed(4)} -> ${paused.think.toFixed(4)}`);
+
+  const firstResume = res[0];
+  const worstResumeJump = Math.max(
+    ...res.map((s) => Math.abs(s.cSteer - pre.cSteer))
+  );
+  const worstResumeThrottleJump = Math.max(
+    ...res.map((s) => Math.abs(s.cThrottle - pre.cThrottle))
+  );
+  log(`resume: first frame steer=${firstResume.cSteer.toFixed(2)} thr=${firstResume.cThrottle.toFixed(2)} cmd=${firstResume.cmdSteer.toFixed(2)}; worst jumps steer ${worstResumeJump.toFixed(3)}, throttle ${worstResumeThrottleJump.toFixed(3)}`);
+  // A single physics tick of control movement is bounded by the damp rate; anything larger than
+  // a handful of ticks' worth means a command discontinuity. 0.12 / 0.18 are ~2 ticks at the AI's
+  // slowest reaction rate, well under the ~0.7 jump a zeroed command would produce.
+  check(worstResumeJump < 0.12, 'no steering jump on the first frames after resume', `max ${worstResumeJump.toFixed(3)}`);
+  check(worstResumeThrottleJump < 0.18, 'no throttle jump on the first frames after resume', `max ${worstResumeThrottleJump.toFixed(3)}`);
+
+  // ---- 3. a mode switch mid-race also resets the controllers -----------------------------
+  await evalSafe(page, () => {
+    const race = window.__NFT.ctx.race;
+    race.setMode('sprint');
+    race.restart();
+  });
+  const modeSnap = await snapshot(page);
+  check(modeSnap.cars.every((c) => c.ai === null || Math.abs(c.ai.offset) < 0.01) && modeSnap.phase === 'countdown',
+    'mode switch restarts into a clean controller state', `phase ${modeSnap.phase}`);
+
+  return { respawn, pause };
 }
 
 async function testSolo(page) {
@@ -664,11 +1027,19 @@ async function testSkill(page) {
 let browser = null;
 try {
   if (!(await portOpen(PORT))) throw new Error(`no dev server on :${PORT} — start vite first`);
+  // ANGLE backend is platform-specific: `metal` only exists on macOS. On Windows it silently
+  // falls back to SwiftShader, which renders at ~2 fps and turns a full suite into an hour of
+  // wall clock. Pick the native backend for the host so the simulation rate is real.
+  const ANGLE = {
+  darwin: 'metal',
+  win32: 'd3d11',
+  linux: 'vulkan',
+  }[process.platform] ?? 'metal';
   browser = await chromium.launch({
     headless: !flag('headed'),
     args: [
       '--use-gl=angle',
-      '--use-angle=metal',
+      `--use-angle=${ANGLE}`,
       '--enable-gpu',
       '--ignore-gpu-blocklist',
       '--enable-unsafe-swiftshader',
@@ -705,10 +1076,11 @@ try {
   await page.evaluate(() => window.__NFT.settle(1));
   log('booted');
 
-  const run = { probe: testProbe, race: testRace, cheat: testCheat, solo: testSolo, skill: testSkill, diag: testDiag };
+  const run = { probe: testProbe, race: testRace, cheat: testCheat, respawn: testRespawn, solo: testSolo, skill: testSkill, diag: testDiag };
   if (TEST === 'all') {
     await testRace(page);
     await testCheat(page);
+    await testRespawn(page);
     await testSolo(page);
     await testSkill(page);
   } else if (run[TEST]) {

@@ -232,6 +232,10 @@ export class RaceSystem {
         c.state.damage.total = 0;
       }
     });
+    // A restart is a fresh event: every controller goes back to its constructor state (including
+    // the learned pace adaptation), then is resynced against the new grid pose. `physics.reset`
+    // does not touch `veh.controls`, so without this the first tick of the new race would run the
+    // previous race's last lock and pedal through the physics step.
     for (const d of this._drivers.values()) {
       d.reset();
       d.resync();
@@ -242,10 +246,20 @@ export class RaceSystem {
     this.start();
   }
 
-  togglePause() {
-    this.paused = !this.paused;
-    this.ctx.game.paused = this.paused;
-    this.ctx.hud?.setScreen?.(this.paused ? 'paused' : 'race');
+  togglePause(on = !this.paused) {
+    const want = !!on;
+    if (want === this.paused) return;
+    this.paused = want;
+    this.ctx.game.paused = want;
+    this.ctx.hud?.setScreen?.(want ? 'paused' : 'race');
+    if (!want) {
+      // Simulation has been stopped, so nothing in the AI way of thinking may have advanced while
+      // paused; still, the measured-yaw reference and the reaction filters crossed a wall-clock
+      // gap, and the think clock must fire on the first live tick. The commanded controls are
+      // deliberately left as they were: the car did not move, so zeroing them would be the jump.
+      for (const d of this._drivers.values()) d.resumeFromPause?.();
+      this._playerAi?.resumeFromPause?.();
+    }
   }
 
   _emitCountdown(n) {
@@ -328,8 +342,18 @@ export class RaceSystem {
     if (speedKmh) this.ctx.physics.setVelocityAlong?.(car, speedKmh / 3.6);
     if (creditCheckpoints) this.rules.place(car, wrap01(t), this.time, this.rules.record(car).lap);
     else this.rules.noteJump(car, wrap01(t));
-    this._drivers.get(car)?.resync();
-    if (car === this.ctx.cars.player) this._playerAi?.resync();
+    // `resync()` clears the controller's pose-derived state and writes the cleared commands
+    // through to `veh.controls` (physics does not do that for us), and `hint` must be re-seeded
+    // at the destination or the next projection can snap to the wrong part of the circuit.
+    const d = this._drivers.get(car);
+    if (d) {
+      d.resync();
+      d.hint = wrap01(t);
+    }
+    if (car === this.ctx.cars.player) {
+      this._playerAi?.resync();
+      this._playerAi && (this._playerAi.hint = wrap01(t));
+    }
   }
 
   // ================================================================= simulation
@@ -535,6 +559,14 @@ export class RaceSystem {
   /**
    * Put a car back on the racing line facing the right way, at the same arc position (so a
    * respawn can never buy progress) with a short penalty.
+   *
+   * The AI controller is reset to a clean state at the new pose. That is a correctness fix, not
+   * polish: `physics.reset` zeroes the car's velocity and pose but NOT `veh.controls`, and the
+   * physics step runs BEFORE this race tick, so the pre-respawn lock and pedals would be applied
+   * to the car on the first tick after being dropped onto the line. `resync()` also clears the
+   * reaction filters, the lateral offset, the pass commitment and the mistake/stuck timers, and
+   * re-arms the think clock, so the next plan is computed against the new pose instead of the old.
+   * Progress is untouched: the car resumes at `rec.t`, with the checkpoints it had earned.
    */
   _respawn(car, reason = 'manual') {
     const track = this.ctx.world.track;
@@ -549,6 +581,7 @@ export class RaceSystem {
     const d = this._drivers.get(car);
     if (d) {
       d.resync();
+      d.hint = t; // plan against the respawn point, not the pre-respawn hint
       d.stats.respawns++;
     }
     if (car === this.ctx.cars.player) {
