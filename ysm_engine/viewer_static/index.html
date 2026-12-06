@@ -172,17 +172,20 @@
 
         <div class="card" id="boneEditorCard">
           <div class="card-head">
-            <span class="card-title">当前骨骼：<span id="selBoneName" class="gold-text">未选择</span></span>
+            <span class="card-title">当前骨骼：<span id="selBoneName" class="gold-text">未选择</span>
+              <span id="boneLockBadge" class="lock-badge hidden" title="该骨骼已进入手动覆盖：播放/拖动时间轴时动画轨道不会改写它，点击“清除覆盖”立即回到当前动画姿态">📌 手动覆盖中</span>
+            </span>
             <button id="btnResetBone" class="link-btn">重置此骨骼</button>
           </div>
 
           <div class="model-part-row">
-            <span>调节模式：</span>
+            <span>调姿方式：</span>
             <div class="segment-row compact" id="boneModeSeg">
-              <button class="seg-btn active" data-bmode="add" title="在当前播放的动作基础上叠加偏移">叠加动画</button>
-              <button class="seg-btn" data-bmode="replace" title="忽略动画轨道，完全由手动值控制该骨骼">覆盖动作</button>
+              <button class="seg-btn active" data-bmode="replace" title="滑块数值即该骨骼最终姿态；拖动后该骨骼锁定为手动覆盖，播放动画时跳过其动画轨道">📌 锁定覆盖</button>
+              <button class="seg-btn" data-bmode="add" title="在当前动画姿态上叠加滑块偏移（旧版叠加模式，动画仍会驱动基础姿态）">➕ 叠加偏移</button>
             </div>
           </div>
+          <p class="help-note bone-mode-hint">拖动任一滑块后，该骨骼进入<strong>手动覆盖</strong>：动画推进时其姿态保持不变，其余骨骼照常播放；点击右上角「清除覆盖」即回到当前时间的动画姿态。切换动作 / 拖动时间轴会保留覆盖集合。</p>
 
           <div class="axis-group">
             <div class="axis-group-head">
@@ -420,6 +423,9 @@
               <button class="seg-btn" data-part="arm">手臂 (arm)</button>
             </div>
           </div>
+          <button id="btnClearModel" class="btn btn-ghost btn-full btn-danger-ghost" title="移除当前模型，完整重置骨骼姿态/覆盖集合/播放时间，并释放旧 GPU 缓冲与纹理">
+            🗑 移除当前模型（重置姿态并释放 GPU 资源）
+          </button>
         </div>
 
         <div class="card">

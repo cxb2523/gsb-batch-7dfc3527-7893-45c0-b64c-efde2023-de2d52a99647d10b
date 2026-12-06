@@ -26,8 +26,11 @@ export function loadImageFromBytes(bytes, mime = "image/png") {
     const blob = new Blob([bytes], { type: mime });
     const url = URL.createObjectURL(blob);
     const img = new Image();
+    // Keep the object URL alive for the page lifetime: the texture list preview
+    // reuses `img.src`; revoking here would make that <img> fail with
+    // ERR_FILE_NOT_FOUND. The URL is released when the page unloads.
+    img.objectUrl = url;
     img.onload = () => {
-      URL.revokeObjectURL(url);
       resolve(img);
     };
     img.onerror = (err) => {

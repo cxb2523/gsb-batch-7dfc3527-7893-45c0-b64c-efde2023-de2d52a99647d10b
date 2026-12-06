@@ -945,3 +945,52 @@ input[type="range"] {
 .custom-sky-badge.hidden {
   display: none;
 }
+
+/* ============================================================================
+   Manual bone override (pose lock) indicators
+   ============================================================================ */
+.bone-locked-dot {
+  background: #ffc83d;
+  box-shadow: 0 0 7px rgba(255, 200, 61, 0.9);
+}
+
+.lock-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #3a2a05;
+  background: linear-gradient(135deg, #ffd670, #ffb84d);
+  border: 1px solid rgba(255, 214, 112, 0.65);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.lock-badge.hidden {
+  display: none !important;
+}
+
+.bone-mode-hint {
+  margin: 8px 2px 2px;
+}
+
+.bone-mode-hint strong {
+  color: #ffd670;
+  font-weight: 600;
+}
+
+.btn-danger-ghost {
+  margin-top: 10px;
+  color: #ff9d9d;
+  border: 1px solid rgba(255, 120, 120, 0.32);
+  background: rgba(255, 90, 90, 0.08);
+}
+
+.btn-danger-ghost:hover {
+  background: rgba(255, 90, 90, 0.18);
+  border-color: rgba(255, 120, 120, 0.55);
+  color: #ffc4c4;
+}

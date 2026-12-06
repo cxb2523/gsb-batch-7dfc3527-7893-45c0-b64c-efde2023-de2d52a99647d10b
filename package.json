@@ -1,0 +1,14 @@
+{
+  "name": "ysm-ai-engine-viewer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-dependency WebGL2 YSM viewer front-end modules and repeatable pose-state acceptance.",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/accept_pose_state.mjs",
+    "accept:pose": "node tests/accept_pose_state.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

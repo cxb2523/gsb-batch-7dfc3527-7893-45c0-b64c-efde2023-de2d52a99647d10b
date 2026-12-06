@@ -1,6 +1,7 @@
 import { unzipBuffer } from "./zip_reader.js";
 import { parseYsmFileMap, parseBBModel, loadImageFromBytes } from "./bedrock_parser.js";
-import { evaluateAnimation, getAnimationLength, mergePoses } from "./molang.js";
+import { getAnimationLength } from "./molang.js";
+import { PoseController } from "./pose_state.js";
 import { YsmWebGLRenderer } from "./webgl_renderer.js";
 import { decodeRadianceHDR, sampleHemisphereColors } from "./hdr_loader.js";
 
@@ -204,9 +205,15 @@ const BONE_HINTS = {
 
 // ============================================================================
 // Application State
+//
+// `pose` (PoseController) is the SINGLE source of truth for bone pose:
+// playback clock, manual override set, selected bone and head-look all live
+// there and are consumed by both the inspector UI and the WebGL renderer.
+// `state` only holds pack-level / UI-tab / import preferences.
 // ============================================================================
 const $ = (id) => document.getElementById(id);
 const renderer = new YsmWebGLRenderer($("glCanvas"));
+const pose = new PoseController();
 
 const state = {
   pack: null,
@@ -214,18 +221,14 @@ const state = {
   activeTexIndex: 0,
   activeAnim: "idle",
   activeTab: "anim",
-  playing: true,
-  loop: true,
   useParallel: true,
-  speed: 1.0,
-  animTime: 0,
-  parallelTime: 0,
-  headYaw: 0,
-  headPitch: 0,
-  selectedBone: null,
-  boneOverrides: new Map(), // boneName -> { rotation:[0,0,0], position:[0,0,0], scale:[1,1,1], hidden:false, mode:'add' }
   skySyncAmb: true,
 };
+
+// Preferred combination mode for bones that do not have an override yet:
+// "replace" = WYSIWYG absolute lock (default required behaviour),
+// "add"     = legacy additive offset on top of the animation.
+let editorPreferredMode = "replace";
 
 let toastTimer = null;
 function showToast(msg, duration = 2800) {
@@ -243,9 +246,15 @@ function activatePack(pack, resetCamera = true) {
   state.pack = pack;
   state.activePart = "main";
   state.activeTexIndex = 0;
-  state.animTime = 0;
+  state.activeAnim = "idle";
 
   const geo = pack.models.main;
+
+  // 1) Shared pose state: FULL reset (overrides + time + selection + clocks).
+  pose.bindModel(geo, { part: "main", playing: true });
+
+  // 2) GPU resources: setGeometry deletes the previous model VAO/VBO and
+  //    rebuilds batches; setTexture deletes the previous model texture.
   renderer.setGeometry(geo);
   if (pack.textures.length > 0) {
     renderer.setTexture(pack.textures[0].image);
@@ -276,30 +285,33 @@ function activatePack(pack, resetCamera = true) {
     b.classList.toggle("active", b.dataset.part === "main");
   });
 
-  state.boneOverrides.clear();
-  state.selectedBone = geo.bones.find((b) => b.name === "RightArm")?.name || geo.bones[0]?.name || null;
+  editorPreferredMode = "replace";
 
   updateHudStats();
   renderAnimList();
   renderBoneTree();
   syncBoneEditorUi();
   renderTextureList();
-  syncTimeControls();
+  syncTransportUi();
+  syncHeadUi();
 }
 
 function switchModelPart(part) {
   if (!state.pack || !state.pack.models[part]) return;
   state.activePart = part;
   const geo = state.pack.models[part];
+
+  // Switching the displayed model part is a model change: full pose reset.
+  pose.bindModel(geo, { part, playing: true });
+
   renderer.setGeometry(geo);
   renderer.frameModel("threeQuarter");
 
   const anims = state.pack.animations[part] || {};
   const keys = Object.keys(anims);
   state.activeAnim = anims.idle ? "idle" : keys[0] || "__bind__";
-  state.animTime = 0;
-  state.boneOverrides.clear();
-  state.selectedBone = geo.bones[0]?.name || null;
+
+  editorPreferredMode = "replace";
 
   document.querySelectorAll("#partSeg .seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.part === part);
@@ -308,7 +320,49 @@ function switchModelPart(part) {
   renderAnimList();
   renderBoneTree();
   syncBoneEditorUi();
-  syncTimeControls();
+  syncTransportUi();
+  syncHeadUi();
+}
+
+/** Remove the loaded model entirely and release its GPU resources. */
+function clearLoadedModel() {
+  if (!state.pack) {
+    showToast("当前没有已加载的模型");
+    return;
+  }
+  renderer.clearModel();
+  pose.unbindModel();
+
+  state.pack = null;
+  state.activePart = "main";
+  state.activeTexIndex = 0;
+  state.activeAnim = "__bind__";
+  editorPreferredMode = "replace";
+
+  $("modelMetaSub").textContent = "模型已移除 · 请拖入或点击导入 .zip / .bbmodel / 模型文件夹";
+  $("infoName").textContent = "未加载模型";
+  $("infoTips").textContent = "";
+  $("statName").textContent = "未加载模型";
+  $("statBones").textContent = "0 骨骼";
+  $("statCubes").textContent = "0 方块";
+  $("statTex").textContent = "-";
+  $("animCount").textContent = "0";
+  $("animList").innerHTML = "";
+  $("boneCountLabel").textContent = "0";
+  $("boneTree").innerHTML = "";
+  $("texList").innerHTML = "";
+  const texPreview = $("texPreview");
+  if (texPreview) texPreview.removeAttribute("src");
+  const armBtn = document.querySelector('#partSeg [data-part="arm"]');
+  if (armBtn) armBtn.disabled = true;
+  document.querySelectorAll("#partSeg .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.part === "main");
+  });
+
+  syncBoneEditorUi();
+  syncTransportUi();
+  syncHeadUi();
+  showToast("已移除模型：骨骼姿态、覆盖集合与播放时间已重置，GPU 缓冲/纹理已释放");
 }
 
 function updateHudStats() {
@@ -348,9 +402,11 @@ function renderAnimList() {
     btn.className = "anim-pill" + (state.activeAnim === name ? " active" : "");
     btn.innerHTML = `<span class="cn">${cn}</span><span class="en">${name === "__bind__" ? "static" : name}</span>`;
     btn.addEventListener("click", () => {
+      // Switching animation keeps the manual override set intact; locked
+      // bones keep their absolute pose, unlocked bones follow the new anim.
       state.activeAnim = name;
-      state.animTime = 0;
-      state.playing = true;
+      pose.time = 0;
+      pose.playing = true;
       $("btnPlayPause").textContent = "⏸ 暂停";
       renderAnimList();
       syncTimeControls();
@@ -390,44 +446,48 @@ function getActiveAnimObj() {
   return state.pack.animations?.[state.activePart]?.[state.activeAnim] || null;
 }
 
+/** The optional parallel0 breeze layer currently merged by the tick. */
+function getActiveParallelAnim() {
+  const p0 = state.pack?.animations?.[state.activePart]?.parallel0;
+  if (
+    state.useParallel &&
+    p0 &&
+    state.activeAnim !== "parallel0" &&
+    state.activeAnim !== "__bind__"
+  ) {
+    return p0;
+  }
+  return null;
+}
+
 function syncTimeControls() {
   const anim = getActiveAnimObj();
   const len = anim ? getAnimationLength(anim) : 1.0;
   const rng = $("rngTime");
   rng.max = String(len);
-  const clamped = Math.min(len, Math.max(0, state.animTime));
+  const clamped = Math.min(len, Math.max(0, pose.time));
   rng.value = String(clamped);
   $("timeLabel").textContent = `${clamped.toFixed(2)}s / ${len.toFixed(2)}s`;
+}
+
+function syncTransportUi() {
+  $("btnPlayPause").textContent = pose.playing ? "⏸ 暂停" : "▶ 播放";
+  $("chkLoop").checked = pose.loop;
+  $("rngSpeed").value = String(pose.speed);
+  $("valSpeed").textContent = `${pose.speed.toFixed(2)}×`;
+  syncTimeControls();
+}
+
+function syncHeadUi() {
+  $("rngHeadYaw").value = String(pose.headYaw);
+  $("rngHeadPitch").value = String(pose.headPitch);
+  $("valHeadYaw").textContent = `${Math.round(pose.headYaw)}°`;
+  $("valHeadPitch").textContent = `${Math.round(pose.headPitch)}°`;
 }
 
 // ============================================================================
 // Per-Bone Manual Pose Editor (Hierarchy, Sliders, Mirror, Export)
 // ============================================================================
-function getOrCreateBoneOverride(boneName) {
-  if (!state.boneOverrides.has(boneName)) {
-    state.boneOverrides.set(boneName, {
-      rotation: [0, 0, 0],
-      position: [0, 0, 0],
-      scale: [1, 1, 1],
-      hidden: false,
-      mode: "add",
-    });
-  }
-  return state.boneOverrides.get(boneName);
-}
-
-function isBoneModified(boneName) {
-  const ov = state.boneOverrides.get(boneName);
-  if (!ov) return false;
-  return (
-    ov.hidden ||
-    ov.mode === "replace" ||
-    ov.rotation.some((v) => Math.abs(v) > 1e-3) ||
-    ov.position.some((v) => Math.abs(v) > 1e-3) ||
-    ov.scale.some((v) => Math.abs(v - 1) > 1e-3)
-  );
-}
-
 function buildOrderedBoneTree(bones) {
   const childrenMap = new Map();
   const boneSet = new Set(bones.map((b) => b.name));
@@ -467,12 +527,12 @@ function renderBoneTree() {
     if (filter && !bone.name.toLowerCase().includes(filter) && !hint.toLowerCase().includes(filter)) {
       continue;
     }
-    const ov = state.boneOverrides.get(bone.name);
+    const ov = pose.getOverride(bone.name);
     const hidden = Boolean(ov && ov.hidden);
-    const modified = isBoneModified(bone.name);
+    const locked = pose.hasOverride(bone.name);
 
     const row = document.createElement("div");
-    row.className = "bone-row" + (state.selectedBone === bone.name ? " active" : "");
+    row.className = "bone-row" + (pose.selectedBone === bone.name ? " active" : "");
 
     const left = document.createElement("div");
     left.className = "bone-row-left";
@@ -480,7 +540,9 @@ function renderBoneTree() {
     left.style.paddingLeft = `${indentPx}px`;
 
     const prefix = depth > 0 && !filter ? `<span class="bone-indent">└</span>` : "";
-    const modDot = modified ? `<span class="bone-mod-dot" title="已手动调整"></span>` : "";
+    const modDot = locked
+      ? `<span class="bone-mod-dot bone-locked-dot" title="已进入手动覆盖：播放动画时此骨骼不被轨道改写"></span>`
+      : "";
     const hintTag = hint ? ` <span style="opacity:0.55;font-size:10px;">${hint}</span>` : "";
     left.innerHTML = `${prefix}${modDot}<span>${bone.name}${hintTag}</span>`;
 
@@ -490,15 +552,15 @@ function renderBoneTree() {
     visBtn.textContent = hidden ? "🚫" : "👁";
     visBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const targetOv = getOrCreateBoneOverride(bone.name);
-      targetOv.hidden = !targetOv.hidden;
+      pose.toggleHidden(bone.name);
       renderBoneTree();
+      if (pose.selectedBone === bone.name) syncBoneEditorUi();
     });
 
     row.appendChild(left);
     row.appendChild(visBtn);
     row.addEventListener("click", () => {
-      state.selectedBone = bone.name;
+      pose.selectedBone = bone.name;
       renderBoneTree();
       syncBoneEditorUi();
     });
@@ -507,45 +569,80 @@ function renderBoneTree() {
 }
 
 function syncBoneEditorUi() {
-  const bname = state.selectedBone;
+  const bname = pose.selectedBone;
   const hint = bname && BONE_HINTS[bname] ? ` (${BONE_HINTS[bname]})` : "";
   $("selBoneName").textContent = bname ? `${bname}${hint}` : "未选择";
-  const ov = (bname && state.boneOverrides.get(bname)) || {
-    rotation: [0, 0, 0],
-    position: [0, 0, 0],
-    scale: [1, 1, 1],
-    hidden: false,
-    mode: "add",
-  };
 
-  $("rngBoneRx").value = ov.rotation[0];
-  $("valBoneRx").textContent = `${Math.round(ov.rotation[0])}°`;
-  $("rngBoneRy").value = ov.rotation[1];
-  $("valBoneRy").textContent = `${Math.round(ov.rotation[1])}°`;
-  $("rngBoneRz").value = ov.rotation[2];
-  $("valBoneRz").textContent = `${Math.round(ov.rotation[2])}°`;
+  let vals;
+  if (bname && pose.hasOverride(bname)) {
+    vals = pose.editorValues(bname);
+  } else if (bname && editorPreferredMode === "add") {
+    // Additive mode with no override yet: sliders edit identity deltas.
+    vals = {
+      overridden: false,
+      mode: "add",
+      hidden: false,
+      rotation: [0, 0, 0],
+      position: [0, 0, 0],
+      scale: [1, 1, 1],
+    };
+  } else if (bname) {
+    // Default WYSIWYG: sliders show the current effective (static+anim) pose.
+    // Evaluate fresh so that clearing an override immediately reflects the
+    // animation pose at the current timeline time instead of the last cached
+    // locked frame.
+    pose.computeEffectivePose(getActiveAnimObj(), getActiveParallelAnim());
+    vals = pose.editorValues(bname);
+  } else {
+    vals = {
+      overridden: false,
+      mode: "replace",
+      hidden: false,
+      rotation: [0, 0, 0],
+      position: [0, 0, 0],
+      scale: [1, 1, 1],
+    };
+  }
 
-  $("rngBonePx").value = ov.position[0];
-  $("valBonePx").textContent = ov.position[0].toFixed(1);
-  $("rngBonePy").value = ov.position[1];
-  $("valBonePy").textContent = ov.position[1].toFixed(1);
-  $("rngBonePz").value = ov.position[2];
-  $("valBonePz").textContent = ov.position[2].toFixed(1);
+  $("rngBoneRx").value = vals.rotation[0];
+  $("valBoneRx").textContent = `${Math.round(vals.rotation[0])}°`;
+  $("rngBoneRy").value = vals.rotation[1];
+  $("valBoneRy").textContent = `${Math.round(vals.rotation[1])}°`;
+  $("rngBoneRz").value = vals.rotation[2];
+  $("valBoneRz").textContent = `${Math.round(vals.rotation[2])}°`;
 
-  $("rngBoneSx").value = ov.scale[0];
-  $("valBoneSx").textContent = ov.scale[0].toFixed(2);
-  $("rngBoneSy").value = ov.scale[1];
-  $("valBoneSy").textContent = ov.scale[1].toFixed(2);
-  $("rngBoneSz").value = ov.scale[2];
-  $("valBoneSz").textContent = ov.scale[2].toFixed(2);
+  $("rngBonePx").value = vals.position[0];
+  $("valBonePx").textContent = vals.position[0].toFixed(1);
+  $("rngBonePy").value = vals.position[1];
+  $("valBonePy").textContent = vals.position[1].toFixed(1);
+  $("rngBonePz").value = vals.position[2];
+  $("valBonePz").textContent = vals.position[2].toFixed(1);
 
+  $("rngBoneSx").value = vals.scale[0];
+  $("valBoneSx").textContent = vals.scale[0].toFixed(2);
+  $("rngBoneSy").value = vals.scale[1];
+  $("valBoneSy").textContent = vals.scale[1].toFixed(2);
+  $("rngBoneSz").value = vals.scale[2];
+  $("valBoneSz").textContent = vals.scale[2].toFixed(2);
+
+  const activeMode = vals.overridden ? vals.mode : editorPreferredMode;
   document.querySelectorAll("#boneModeSeg .seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.bmode === ov.mode);
+    b.classList.toggle("active", b.dataset.bmode === activeMode);
   });
+
+  const badge = $("boneLockBadge");
+  if (badge) badge.classList.toggle("hidden", !vals.overridden);
+  const resetBtn = $("btnResetBone");
+  if (resetBtn) {
+    resetBtn.textContent = vals.overridden ? "✕ 清除覆盖" : "重置此骨骼";
+    resetBtn.title = vals.overridden
+      ? "清除该骨骼的手动覆盖，立即回到当前动画时间的姿态"
+      : "重置此骨骼";
+  }
 }
 
 function mirrorSelectedBone() {
-  const bname = state.selectedBone;
+  const bname = pose.selectedBone;
   const geo = state.pack?.models?.[state.activePart];
   if (!bname || !geo) return;
 
@@ -558,59 +655,37 @@ function mirrorSelectedBone() {
     return;
   }
 
-  const src = getOrCreateBoneOverride(bname);
-  const dst = getOrCreateBoneOverride(mirrorName);
+  const src = pose.getOverride(bname) || pose.beginOverride(bname, { mode: editorPreferredMode });
+  const dst = pose.beginOverride(mirrorName, { mode: src.mode });
   dst.rotation = [src.rotation[0], -src.rotation[1], -src.rotation[2]];
   dst.position = [-src.position[0], src.position[1], src.position[2]];
   dst.scale = [...src.scale];
-  dst.mode = src.mode;
+  dst.hidden = src.hidden;
+  pose.selectedBone = mirrorName;
   renderBoneTree();
+  syncBoneEditorUi();
   showToast(`已将 ${bname} 姿态镜像复制到 ${mirrorName}`);
 }
 
 function exportManualPoseJson() {
-  const bonesOut = {};
-  for (const [bname, ov] of state.boneOverrides.entries()) {
-    if (!isBoneModified(bname)) continue;
-    const track = {};
-    if (ov.rotation.some((v) => Math.abs(v) > 1e-3)) {
-      track.rotation = ov.rotation.map((v) => Number(v.toFixed(2)));
-    }
-    if (ov.position.some((v) => Math.abs(v) > 1e-3)) {
-      track.position = ov.position.map((v) => Number(v.toFixed(2)));
-    }
-    if (ov.scale.some((v) => Math.abs(v - 1) > 1e-3)) {
-      track.scale = ov.scale.map((v) => Number(v.toFixed(3)));
-    }
-    if (ov.hidden) {
-      track.scale = [0, 0, 0];
-    }
-    if (Object.keys(track).length > 0) {
-      bonesOut[bname] = track;
-    }
-  }
-  if (Object.keys(bonesOut).length === 0) {
-    showToast("尚未修改任何骨骼，请先拖动骨骼滑块调整姿势！");
+  if (pose.overrideCount() === 0) {
+    showToast("尚未手动覆盖任何骨骼，请先拖动骨骼滑块调整姿势！");
     return;
   }
-  const animPayload = {
-    format_version: "1.8.0",
-    animations: {
-      custom_pose: {
-        loop: true,
-        animation_length: 1.0,
-        bones: bonesOut,
-      },
-    },
-  };
+  const animPayload = pose.buildCustomPoseAnimation();
+  const modifiedCount = Object.keys(animPayload.animations.custom_pose.bones).length;
+  if (modifiedCount === 0) {
+    showToast("当前覆盖均为默认值，暂无可导出的姿态，请先调整滑块！");
+    return;
+  }
   const blob = new Blob([JSON.stringify(animPayload, null, 2)], { type: "application/json;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${(state.pack?.name || "ysm_model").replace(/[^\w\u4e00-\u9fa5-]+/g, "_")}_custom_pose.animation.json`;
+  a.download = `${(state.pack?.name || "ysm_model").replace(/[^\w一-龥-]+/g, "_")}_custom_pose.animation.json`;
   a.click();
   URL.revokeObjectURL(url);
-  showToast(`已导出自定义动作 JSON（含 ${Object.keys(bonesOut).length} 根骨骼）`);
+  showToast(`已导出自定义动作 JSON（含 ${modifiedCount} 根骨骼）`);
 }
 
 // ============================================================================
@@ -779,14 +854,16 @@ async function handleImportedFiles(fileList) {
       return;
     }
 
-    // 4. Single animation JSON hot-swap
+    // 4. Single animation JSON hot-swap (override set is kept, like an anim switch)
     if (files.length === 1 && /\.animation\.json$/i.test(files[0].name) && state.pack) {
       const parsed = JSON.parse(await files[0].text());
       if (parsed.animations) {
         state.pack.animations[state.activePart] = parsed.animations;
         const keys = Object.keys(parsed.animations);
         state.activeAnim = parsed.animations.idle ? "idle" : keys[0] || "__bind__";
-        state.animTime = 0;
+        pose.time = 0;
+        pose.playing = true;
+        $("btnPlayPause").textContent = "⏸ 暂停";
         renderAnimList();
         syncTimeControls();
         showToast(`已加载动画文件：${files[0].name}（${keys.length} 组动作）`);
@@ -889,6 +966,7 @@ function initUI() {
     $("folderInput").click();
   });
   $("btnLoadDemo").addEventListener("click", loadDemoPack);
+  $("btnClearModel").addEventListener("click", clearLoadedModel);
 
   $("fileInput").addEventListener("change", (e) => handleImportedFiles(e.target.files));
   $("folderInput").addEventListener("change", (e) => handleImportedFiles(e.target.files));
@@ -966,55 +1044,50 @@ function initUI() {
     }
     ctx.drawImage(srcCanvas, 0, 0);
     const link = document.createElement("a");
-    link.download = `${(state.pack?.name || "ysm_model").replace(/[^\w\u4e00-\u9fa5-]+/g, "_")}_${state.activeAnim}.png`;
+    link.download = `${(state.pack?.name || "ysm_model").replace(/[^\w一-龥-]+/g, "_")}_${state.activeAnim}.png`;
     link.href = out.toDataURL("image/png");
     link.click();
     showToast("已保存高清 PNG 截图 📸");
   });
 
-  // Animation controls
+  // Animation controls — all drive the shared PoseController
   $("btnPlayPause").addEventListener("click", () => {
-    state.playing = !state.playing;
-    $("btnPlayPause").textContent = state.playing ? "⏸ 暂停" : "▶ 播放";
+    pose.togglePlaying();
+    $("btnPlayPause").textContent = pose.playing ? "⏸ 暂停" : "▶ 播放";
   });
   $("btnResetAnim").addEventListener("click", () => {
-    state.animTime = 0;
+    pose.time = 0;
     syncTimeControls();
   });
   $("chkLoop").addEventListener("change", (e) => {
-    state.loop = e.target.checked;
+    pose.setLoop(e.target.checked);
   });
   $("chkParallel").addEventListener("change", (e) => {
     state.useParallel = e.target.checked;
   });
   $("rngTime").addEventListener("input", (e) => {
-    state.animTime = parseFloat(e.target.value) || 0;
-    state.playing = false;
+    pose.setTime(parseFloat(e.target.value) || 0);
     $("btnPlayPause").textContent = "▶ 播放";
     syncTimeControls();
   });
   $("rngSpeed").addEventListener("input", (e) => {
-    state.speed = parseFloat(e.target.value) || 1.0;
-    $("valSpeed").textContent = `${state.speed.toFixed(2)}×`;
+    pose.setSpeed(parseFloat(e.target.value) || 1.0);
+    $("valSpeed").textContent = `${pose.speed.toFixed(2)}×`;
   });
   $("animSearch").addEventListener("input", renderAnimList);
 
   // Head look controls
   $("rngHeadYaw").addEventListener("input", (e) => {
-    state.headYaw = parseFloat(e.target.value) || 0;
-    $("valHeadYaw").textContent = `${Math.round(state.headYaw)}°`;
+    pose.setHeadLook(parseFloat(e.target.value) || 0, pose.headPitch);
+    $("valHeadYaw").textContent = `${Math.round(pose.headYaw)}°`;
   });
   $("rngHeadPitch").addEventListener("input", (e) => {
-    state.headPitch = parseFloat(e.target.value) || 0;
-    $("valHeadPitch").textContent = `${Math.round(state.headPitch)}°`;
+    pose.setHeadLook(pose.headYaw, parseFloat(e.target.value) || 0);
+    $("valHeadPitch").textContent = `${Math.round(pose.headPitch)}°`;
   });
   $("btnResetHead").addEventListener("click", () => {
-    state.headYaw = 0;
-    state.headPitch = 0;
-    $("rngHeadYaw").value = 0;
-    $("rngHeadPitch").value = 0;
-    $("valHeadYaw").textContent = "0°";
-    $("valHeadPitch").textContent = "0°";
+    pose.setHeadLook(0, 0);
+    syncHeadUi();
   });
 
   // Per-Bone Manual Pose Editor Listeners
@@ -1022,12 +1095,21 @@ function initUI() {
 
   const bindBoneAxis = (id, channel, axisIdx, valId, fmt) => {
     $(id).addEventListener("input", (e) => {
-      if (!state.selectedBone) return;
+      if (!pose.selectedBone) return;
       const v = parseFloat(e.target.value);
-      const ov = getOrCreateBoneOverride(state.selectedBone);
-      ov[channel][axisIdx] = v;
+      // First slider edit PROMOTES the bone into manual-override state.
+      // In the default "replace" mode the override is seeded from the current
+      // effective pose so the bone stays exactly where the viewport shows it.
+      if (!pose.hasOverride(pose.selectedBone)) {
+        pose.beginOverride(pose.selectedBone, { mode: editorPreferredMode });
+      }
+      pose.setManualAxis(pose.selectedBone, channel, axisIdx, v);
       $(valId).textContent = fmt(v);
       renderBoneTree();
+      const badge = $("boneLockBadge");
+      if (badge) badge.classList.remove("hidden");
+      const resetBtn = $("btnResetBone");
+      if (resetBtn) resetBtn.textContent = "✕ 清除覆盖";
     });
   };
   bindBoneAxis("rngBoneRx", "rotation", 0, "valBoneRx", (v) => `${Math.round(v)}°`);
@@ -1042,39 +1124,42 @@ function initUI() {
 
   document.querySelectorAll("#boneModeSeg .seg-btn").forEach((b) => {
     b.addEventListener("click", () => {
-      if (!state.selectedBone) return;
-      const ov = getOrCreateBoneOverride(state.selectedBone);
-      ov.mode = b.dataset.bmode;
+      if (!pose.selectedBone) return;
+      const mode = b.dataset.bmode;
+      editorPreferredMode = mode;
+      if (pose.hasOverride(pose.selectedBone)) {
+        pose.setOverrideMode(pose.selectedBone, mode);
+      }
       syncBoneEditorUi();
       renderBoneTree();
     });
   });
 
   $("btnResetBone").addEventListener("click", () => {
-    if (!state.selectedBone) return;
-    state.boneOverrides.delete(state.selectedBone);
+    if (!pose.selectedBone) return;
+    // Clear this bone's override -> it immediately follows the animation at
+    // the current timeline time on the next frame.
+    pose.clearOverride(pose.selectedBone);
     syncBoneEditorUi();
     renderBoneTree();
   });
   $("btnResetBonePos").addEventListener("click", () => {
-    if (!state.selectedBone) return;
-    const ov = getOrCreateBoneOverride(state.selectedBone);
-    ov.position = [0, 0, 0];
+    if (!pose.selectedBone) return;
+    pose.resetChannel(pose.selectedBone, "position");
     syncBoneEditorUi();
     renderBoneTree();
   });
   $("btnResetBoneScale").addEventListener("click", () => {
-    if (!state.selectedBone) return;
-    const ov = getOrCreateBoneOverride(state.selectedBone);
-    ov.scale = [1, 1, 1];
+    if (!pose.selectedBone) return;
+    pose.resetChannel(pose.selectedBone, "scale");
     syncBoneEditorUi();
     renderBoneTree();
   });
   $("btnResetAllBones").addEventListener("click", () => {
-    state.boneOverrides.clear();
+    pose.clearAllOverrides();
     syncBoneEditorUi();
     renderBoneTree();
-    showToast("已重置全部手动骨骼姿态");
+    showToast("已清除全部手动骨骼覆盖，所有骨骼回到动画姿态");
   });
   $("btnMirrorBone").addEventListener("click", mirrorSelectedBone);
   $("btnExportPose").addEventListener("click", exportManualPoseJson);
@@ -1180,10 +1265,12 @@ function initUI() {
   });
 
   syncLightingUiFromState();
+  syncTransportUi();
+  syncHeadUi();
 }
 
 // ============================================================================
-// Main Render Loop
+// Main Render Loop — one shared effective pose feeds UI state + GPU renderer
 // ============================================================================
 let lastTs = performance.now();
 
@@ -1192,40 +1279,73 @@ function tick(now) {
   lastTs = now;
 
   const anim = getActiveAnimObj();
-  if (state.playing && anim) {
-    const len = getAnimationLength(anim);
-    state.animTime += dt * state.speed;
-    if (len > 1e-6) {
-      if (state.loop && anim.loop !== "hold_on_last_frame") {
-        state.animTime = state.animTime % len;
-      } else if (state.animTime >= len) {
-        state.animTime = len;
-      }
-    }
-    syncTimeControls();
-  }
-  state.parallelTime += dt * state.speed;
+  pose.advance(dt, anim);
+  syncTimeControls();
 
-  let pose = anim ? evaluateAnimation(anim, state.animTime, state.headYaw, state.headPitch, state.loop) : {};
+  const parallelAnim = getActiveParallelAnim();
+  const effectivePose = pose.computeEffectivePose(anim, parallelAnim);
 
-  // Overlay parallel0 gentle breeze layer when enabled and not already viewing parallel0
-  const p0 = state.pack?.animations?.[state.activePart]?.parallel0;
-  if (state.useParallel && p0 && state.activeAnim !== "parallel0" && state.activeAnim !== "__bind__") {
-    const p0Pose = evaluateAnimation(p0, state.parallelTime, state.headYaw, state.headPitch, true);
-    pose = mergePoses(pose, p0Pose);
-  }
-
-  const gizmoBone = state.activeTab === "bones" || renderer.lighting.showSkeleton ? state.selectedBone : null;
+  const gizmoBone = state.activeTab === "bones" || renderer.lighting.showSkeleton ? pose.selectedBone : null;
   renderer.render(
-    pose,
-    { yaw: state.headYaw, pitch: state.headPitch },
+    effectivePose,
+    { yaw: pose.headYaw, pitch: pose.headPitch },
     dt,
-    state.boneOverrides,
     gizmoBone
   );
   requestAnimationFrame(tick);
 }
 
+// ============================================================================
+// Repeatable local-acceptance / automation hook.
+// Exposes the REAL shared state + renderer so the Playwright acceptance
+// (tests/test_pose_acceptance.py) can drive the page and assert the exact
+// matrices the draw passes use. Not used by normal UI flow.
+// ============================================================================
+window.__YSM_VIEWER__ = {
+  version: 2,
+  state,
+  pose,
+  renderer,
+  activatePack,
+  switchModelPart,
+  clearLoadedModel,
+  handleImportedFiles,
+  getActiveAnimObj,
+  getActiveParallelAnim,
+  /**
+   * Deterministic snapshot: optionally seek to `time` (pausing), evaluate the
+   * current animation + parallel layer through the shared controller, and
+   * compute the renderer world transforms from that same effective pose.
+   */
+  computeFrame({ time = undefined, pause = true } = {}) {
+    if (time !== undefined) pose.setTime(time, { pause });
+    const anim = getActiveAnimObj();
+    const effective = pose.computeEffectivePose(anim, getActiveParallelAnim());
+    const xformMap = renderer.computeBoneTransforms(effective, {
+      yaw: pose.headYaw,
+      pitch: pose.headPitch,
+    });
+    // JSON-safe snapshot for automated acceptance (Maps / Float32Arrays
+    // do not cross the Playwright evaluation boundary faithfully).
+    const xforms = {};
+    for (const [name, xf] of xformMap.entries()) {
+      xforms[name] = {
+        mat: Array.from(xf.mat),
+        worldPivot: [...xf.worldPivot],
+        visible: xf.visible,
+      };
+    }
+    return { time: pose.time, effective, xforms };
+  },
+};
+window.__YSM_VIEWER_READY__ = false;
+
 initUI();
-loadDemoPack();
+const demoReady = loadDemoPack()
+  .catch((err) => console.warn("Preload failed:", err))
+  .finally(() => {
+    window.__YSM_VIEWER_READY__ = true;
+    window.dispatchEvent(new CustomEvent("ysm-viewer-ready"));
+  });
+window.__YSM_DEMO_READY_PROMISE__ = demoReady;
 requestAnimationFrame(tick);

@@ -1,0 +1,21 @@
+{
+  "format_version": 2,
+  "spec": 2,
+  "metadata": {
+    "name": "MinimalTwoBone",
+    "tips": "姿态状态验收最小模型：两骨骼 + 一段 1s 循环动画（见 tests/accept_pose_state.mjs 与 tests/test_pose_acceptance.py）"
+  },
+  "files": {
+    "player": {
+      "model": {
+        "main": "models/main.json"
+      },
+      "animation": {
+        "main": "animations/main.animation.json"
+      },
+      "texture": [
+        "textures/default.png"
+      ]
+    }
+  }
+}

@@ -117,7 +117,26 @@ ysm-viewer examples/skull_hoodie_girl/out/skull_hoodie_girl
 
 # 3. 运行全链路单元测试
 python -m unittest discover -s tests -v
+
+# 4. 逐骨骼调姿 / 动画 / 模型加载 姿态状态验收（A1–A6）
+#    纯 Node 逻辑层（零依赖，直接加载浏览器同款 ES 模块）：
+node tests/accept_pose_state.mjs          # 或 npm run accept:pose
+#    完整 Python 验收（含 Python 渲染器数值对照 + 可选 Playwright 真实浏览器 E2E）：
+python tests/test_pose_acceptance.py -v
+#    或纳入 discover 全量跑：
+python -m unittest discover -s tests -p "test_pose_acceptance.py" -v
 ```
+
+> **姿态状态验收说明**：`tests/accept_pose_state.mjs` 会构造「两骨骼 + 一段 1s 循环动画」的最小模型
+> （`BoneA` 静态旋转 0°、RX 关键帧 0→30→0；`BoneB` 静态 RZ 12°、RZ 增量 0→-24→0），
+> 并直接导入预览台真实模块 `viewer_static/js/pose_state.js`、`molang.js` 与 `webgl_renderer.js`
+> （用录制型假 GL 验证 VAO/VBO/纹理删除），断言：
+> 覆盖骨骼在动画推进与 loop 取模下姿态/世界矩阵保持不变、清除覆盖后立即回到当前时间的动画姿态、
+> 切换动画/拖动时间轴保留覆盖集合、同名新模型重载后覆盖为空且旧值不串、旧 GPU 缓冲与纹理被释放、
+> 缺失轨道回落骨骼静态旋转。`tests/test_pose_acceptance.py` 另用 `ysm_engine.renderer.evaluate_animation`
+> 做 Python 对照，并在检测到 Playwright + Chromium 时启动 `ysm-viewer` 驱动真实页面
+> （滑块 → 清除按钮 → 动作切换 → 时间轴 → 拖入同名 `.zip` 重载 → 移除模型）完成端到端验收；
+> 缺少 Node/浏览器时对应层级自动跳过。
 
 <details>
 <summary>📂 <b>点击展开完整仓库目录结构</b></summary>
@@ -148,6 +167,16 @@ ysm-ai-engine/
 │   ├── package.py                     # 校验 + .zip / .bbmodel 打包器
 │   ├── viewer.py                      # 零依赖本地 WebGL2 3D 模型预览器服务 (ysm-viewer)
 │   └── viewer_static/                 # 纯原生 WebGL2 展示与骨骼调姿前端资源
+│       └── js/
+│           ├── app.js                 # 预览台 UI / 播放循环（经 PoseController 共享姿态）
+│           ├── pose_state.js          # 单一可预测骨骼姿态状态：手动覆盖 / 动画求值 / 模型重置
+│           ├── molang.js              # Bedrock Molang 与关键帧动画求值（对齐 renderer.py）
+│           ├── bedrock_parser.js      # YSM ZIP / 散文件 / .bbmodel 解析
+│           ├── webgl_renderer.js     # WebGL2 渲染、骨骼矩阵与 GPU 资源生命周期
+│           ├── zip_reader.js
+│           └── hdr_loader.js
+│
+├── package.json                       # 仅声明 type:module 与 `npm run accept:pose`（无第三方依赖）
 │
 ├── prompts/                           # AI Agent 上下文规范与 Skill 模板
 │   ├── AGENT_GUIDE.md                 # AI 建模 SOP、Bedrock 坐标系与 YSM 2.6.0 硬性规范
@@ -163,7 +192,9 @@ ysm-ai-engine/
 ├── docs/showcase/                     # README 展示效果图
 └── tests/                             # 自动化全链路与预览器回归测试
     ├── test_pipeline.py
-    └── test_viewer.py
+    ├── test_viewer.py
+    ├── test_pose_acceptance.py        # 姿态状态验收：Python 对照 + Node 驱动 + Playwright E2E
+    └── accept_pose_state.mjs          # 零依赖 Node 验收（两骨骼循环模型，A1–A6 断言）
 ```
 
 </details>

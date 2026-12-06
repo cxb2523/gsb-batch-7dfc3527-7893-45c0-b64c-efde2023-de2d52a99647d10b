@@ -1026,7 +1026,52 @@ export class YsmWebGLRenderer {
     }
   }
 
-  computeBoneTransforms(animPose, headOverride = { yaw: 0, pitch: 0 }, boneOverrides = null) {
+  /**
+   * Release the GPU geometry resources (model VAO/VBO) and detach the current
+   * geometry. Used when the model is removed or before rebuilding. The model
+   * texture is released separately by clearModel()/setTexture().
+   */
+  deleteGeometryResources() {
+    const gl = this.gl;
+    if (this.modelVao) {
+      gl.deleteVertexArray(this.modelVao);
+      this.modelVao = null;
+    }
+    if (this.modelVbo) {
+      gl.deleteBuffer(this.modelVbo);
+      this.modelVbo = null;
+    }
+    this.modelVao = null;
+    this.modelVbo = null;
+    this.boneBatches = [];
+    this.boneMap = new Map();
+    this.geo = null;
+  }
+
+  /**
+   * Full teardown of the loaded model: geometry buffers + model texture.
+   * The shared shadow map / stage / skybox resources belong to the studio and
+   * are intentionally kept alive.
+   */
+  clearModel() {
+    this.deleteGeometryResources();
+    if (this.texture) {
+      this.gl.deleteTexture(this.texture);
+      this.texture = null;
+    }
+    this.modelBounds = { minY: 0, maxY: 32, centerY: 16, radius: 18 };
+  }
+
+  /**
+   * Build world matrices from the SHARED effective pose produced by
+   * PoseController.computeEffectivePose(). Every entry is the FINAL Bedrock
+   * channel set for a bone (static bind rotation + animation delta, or the
+   * absolute manual override), so the renderer no longer mixes pose sources.
+   *
+   * `effectivePose`: { boneName: { rotation:[rx,ry,rz] deg Bedrock,
+   *                               position:[x,y,z], scale:[sx,sy,sz], hidden } }
+   */
+  computeBoneTransforms(effectivePose, headOverride = { yaw: 0, pitch: 0 }) {
     const cache = new Map();
     if (!this.geo) return cache;
 
@@ -1043,35 +1088,17 @@ export class YsmWebGLRenderer {
         pVis = p.visible;
       }
 
-      const ov = boneOverrides ? boneOverrides.get(bname) : null;
-      let visible = pVis && !b.neverRender && !(ov && ov.hidden);
+      const ep = effectivePose?.[bname];
+      const visible = pVis && !b.neverRender && !(ep && ep.hidden);
       const pivRh = [-b.pivot[0], b.pivot[1], b.pivot[2]];
-      const pose = animPose?.[bname];
 
-      let rot;
-      let pos;
-      let scale;
-      if (ov && ov.mode === "replace") {
-        rot = [b.rotation[0] + ov.rotation[0], b.rotation[1] + ov.rotation[1], b.rotation[2] + ov.rotation[2]];
-        pos = [ov.position[0], ov.position[1], ov.position[2]];
-        scale = [ov.scale[0], ov.scale[1], ov.scale[2]];
-      } else {
-        rot = [
-          b.rotation[0] + (pose ? pose.rotation[0] : 0) + (ov ? ov.rotation[0] : 0),
-          b.rotation[1] + (pose ? pose.rotation[1] : 0) + (ov ? ov.rotation[1] : 0),
-          b.rotation[2] + (pose ? pose.rotation[2] : 0) + (ov ? ov.rotation[2] : 0),
-        ];
-        pos = [
-          (pose ? pose.position[0] : 0) + (ov ? ov.position[0] : 0),
-          (pose ? pose.position[1] : 0) + (ov ? ov.position[1] : 0),
-          (pose ? pose.position[2] : 0) + (ov ? ov.position[2] : 0),
-        ];
-        scale = [
-          (pose ? pose.scale[0] : 1) * (ov ? ov.scale[0] : 1),
-          (pose ? pose.scale[1] : 1) * (ov ? ov.scale[1] : 1),
-          (pose ? pose.scale[2] : 1) * (ov ? ov.scale[2] : 1),
-        ];
-      }
+      // Copy arrays: the head-look adjustment below must not mutate the
+      // controller's cached effective pose.
+      const rot = ep
+        ? [ep.rotation[0], ep.rotation[1], ep.rotation[2]]
+        : [b.rotation?.[0] || 0, b.rotation?.[1] || 0, b.rotation?.[2] || 0];
+      const pos = ep ? [ep.position[0], ep.position[1], ep.position[2]] : [0, 0, 0];
+      const scale = ep ? [ep.scale[0], ep.scale[1], ep.scale[2]] : [1, 1, 1];
 
       // Apply manual interactive head look override onto AllHead (or Head if no AllHead)
       if (
@@ -1083,14 +1110,15 @@ export class YsmWebGLRenderer {
       }
 
       const posRh = [-pos[0], pos[1], pos[2]];
+      let finalVisible = visible;
       if (Math.abs(scale[0]) < 1e-4 || Math.abs(scale[1]) < 1e-4 || Math.abs(scale[2]) < 1e-4) {
-        visible = false;
+        finalVisible = false;
       }
 
       const localMat = mat4BoneLocal(pivRh, rot, posRh, scale);
       const worldMat = mat4Mul(pMat, localMat);
       const worldPivot = transformPoint(worldMat, pivRh);
-      const res = { mat: worldMat, worldPivot, visible };
+      const res = { mat: worldMat, worldPivot, visible: finalVisible };
       cache.set(bname, res);
       return res;
     };
@@ -1111,7 +1139,7 @@ export class YsmWebGLRenderer {
     }
   }
 
-  render(animPose, headOverride, dtSeconds = 0, boneOverrides = null, selectedBoneName = null) {
+  render(effectivePose, headOverride = { yaw: 0, pitch: 0 }, dtSeconds = 0, selectedBoneName = null) {
     this.resizeIfNeeded();
     const gl = this.gl;
     const W = this.canvas.width;
@@ -1167,7 +1195,7 @@ export class YsmWebGLRenderer {
     const lightProj = mat4Ortho(-shadowHalf, shadowHalf, -shadowHalf, shadowHalf, 10, 150);
     const lightVP = mat4Mul(lightProj, lightView);
 
-    const xforms = this.computeBoneTransforms(animPose, headOverride, boneOverrides);
+    const xforms = this.computeBoneTransforms(effectivePose, headOverride);
 
     // ------------------------------------------------------------------
     // PASS 1: Shadow Depth Map
