@@ -624,8 +624,10 @@ const STANDALONE = (typeof matchMedia === 'function' &&
 /* ================= Pause (solo flights only) =================
    Esc, P or the phone's pause button. Co-op and versus can't pause: the others are still playing.
    A run resumes after a 3-2-1 countdown (3 s: time to get your bearings, and pausing can't be used to study a dodge
-   frame by frame); test flights and training resume at once. Ending or
-   restarting a run takes two clicks and counts like being shot down: the score is saved and sent to the leaderboard. */
+   frame by frame); test flights and training resume at once. For ordinary solo runs, End run (and Restart, which
+   also saves the run first) takes two clicks and counts like being shot down: the score is saved and sent to the
+   leaderboard. The AI Ladder is the exception: its two buttons follow ladder rules (restartLadderLevel /
+   endLadderRun below) and never record a run or submit a score. */
 let paused = null;                        // null | { count: null (menu open) or seconds left of the 3-2-1 countdown }
 // a 3-2-1 countdown (one second each) to get your bearings again before the fight goes on
 const RESUME_COUNT = 3;
@@ -654,10 +656,23 @@ function showPauseMenu() {
     : testFlight ? 'Test flight' : 'Training';
   $('pausePerf').textContent = Quality.readout();
   $('pauseSound').textContent = `Sound: ${Sound.on() ? 'ON' : 'OFF'}`;
-  $('pauseNote').textContent = ladder.active ? 'Restart starts this level over. End run goes back to the hangar (your ladder progress is kept).'
+  $('pauseNote').textContent = ladder.active
+    ? 'Restart starts this level over at round 1: kills reset to 0-0, the AI respawns at full hull, your missiles and the round timer reset (the level number stays). End run goes back to the hangar (your ladder progress is kept: the highest cleared level stays) and does not save this run or submit to the leaderboard.'
     : real ? 'Restart and End run need two clicks. Both count like being shot down: this run\'s score is saved.' : '';
 }
-function hidePause() { paused = null; document.getElementById('pauseBox').style.display = 'none'; }
+// Close the pause overlay and clear every piece of its transient state. Hiding only #pauseBox would leave the
+// 3-2-1 countdown element (or an armed "click again" button) as stale DOM state when a ladder Restart/End is taken
+// while the countdown is running; resetting them here makes any exit path (Resume countdown finishing, Restart,
+// End run, the hangar button, entering the hangar) leave a clean pause UI for the next time.
+function hidePause() {
+  paused = null;
+  document.getElementById('pauseBox').style.display = 'none';
+  const count = document.getElementById('pauseCount');
+  count.style.display = 'none';
+  count.textContent = '3';
+  disarm('pauseRestart');
+  disarm('pauseEnd');
+}
 function resumeGame() {
   if (!paused || paused.count !== null) return;
   if (!realRun()) { hidePause(); return; }
@@ -676,17 +691,33 @@ function confirmClick(id, action) {
   b.textContent = id === 'pauseRestart' ? 'Click again to restart' : 'Click again to end the run';
   b.classList.add('armed');
 }
-function pauseRestart() {
+// AI Ladder Restart: the current level starts again from round 1. startLadder runs the full launch path, which
+// tears down the previous duelist (launch -> endLadder -> dropDuelist), rebuilds and resets the player plane and
+// weapons, then Ladder.begin zeroes both kill counts / the round clock / round number and spawnDuelist creates a
+// brand-new AI at full hull. The level number passed in is the one already underway, so progress is kept.
+function restartLadderLevel() {
+  const level = ladder.level;
+  hidePause();                 // clear the menu, any running 3-2-1 countdown and armed-button state first
+  startLadder(level);
+}
+// AI Ladder End run: leave straight for the hangar. enterHangar -> endLadder drops the duelist and resets the
+// battlefield; neither recordRunNow nor any Leaderboard submit is called, and Save.data.ladderLevel (the highest
+// cleared level, set only in ladderOver on a win) is untouched.
+function endLadderRun() {
   hidePause();
-  if (ladder.active) { startLadder(ladder.level); return; }
+  enterHangar();
+}
+function pauseRestart() {
+  if (ladder.active) { restartLadderLevel(); return; }
+  hidePause();
   if (!unranked) { recordRunNow(); submitToLeaderboard({ textContent: '' }); } else submitCreative({ textContent: '' });
   const had = score;
   restart();
   if (had > 0 && !unranked) hud.message(`LAST RUN SAVED · ${had}`, 1.8, `${planeName.toUpperCase()} · TAKE OFF`);
 }
 function pauseEnd() {
+  if (ladder.active) { endLadderRun(); return; }
   hidePause();
-  if (ladder.active) { enterHangar(); return; }
   plane.deathCause = 'ENDED';
   endGame();
 }
