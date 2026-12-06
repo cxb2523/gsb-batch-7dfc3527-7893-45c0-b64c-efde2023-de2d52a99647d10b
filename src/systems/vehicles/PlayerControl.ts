@@ -25,6 +25,8 @@ export class PlayerControl {
   private pending: PendingEnter | null = null;
   private readonly prompt = { key: 'F', text: '' };
   private promptShown = false;
+  /** Vehicle the currently visible F prompt belongs to (so recycling it drops the prompt). */
+  private promptVehicle: Vehicle | null = null;
   private readonly stateInfo = { id: 'sedan', speedKmh: 0, health: 0 };
   private readonly door = new Vector3();
 
@@ -48,8 +50,9 @@ export class PlayerControl {
     if (this.vehicle) {
       const v = this.vehicle;
       if (!v.isAlive || !v.playerDriven) {
-        // Exploded or despawned under us: the FX code already dismounted the player.
-        this.vehicle = null;
+        // Exploded or despawned under us through a path that did not release the
+        // binding yet: finish the synchronous release (dismount + HUD + prompt).
+        this.releaseVehicle(v);
         return;
       }
       if (!player.isAlive) {
@@ -94,6 +97,7 @@ export class PlayerControl {
       return;
     }
     const carjack = target.driver !== null || target.driverEntity !== null;
+    this.promptVehicle = target;
     this.setPrompt(`${carjack ? 'Steal' : 'Enter'} ${target.archetype.name}`);
     if (input.wasPressed('KeyF')) this.beginEnter(target, carjack);
   }
@@ -148,23 +152,75 @@ export class PlayerControl {
     return target;
   }
 
+  /** Player-initiated exit (F / debug `vehicles.exit`): door sound and speed bail damage. */
   exitCurrent(): void {
     const v = this.vehicle;
     if (!v || !this.game.systems.has('player')) return;
+    this.detach(v, { damage: true, sound: true });
+  }
+
+  /**
+   * Synchronously release every player-side state bound to `v`: the active car
+   * (dismounting the player at the door), a pending enter timer targeting it,
+   * the matching F prompt and the `state.vehicle` HUD read model.
+   *
+   * This is the single chokepoint for the destruction/recycle/load chain:
+   * `VehicleSystem.releaseOccupants` calls it before a burning/exploding vehicle
+   * is destroyed and every `despawn`. Unlike {@link exitCurrent} it is not a
+   * player bail-out, so it plays no door sound and applies no exit damage.
+   * Safe to call repeatedly and from paths (explosion FX) that already ejected
+   * the player themselves.
+   */
+  releaseVehicle(v: Vehicle): void {
+    if (this.vehicle === v) {
+      this.detach(v, { damage: false, sound: false });
+    } else if (this.game.systems.has('player') && this.game.player.mountedVehicle === v) {
+      // Scripted mount (missions/debug forceMount) that the per-tick adoption
+      // has not bound yet, or a binding lost to an external seat exit.
+      this.detach(v, { damage: false, sound: false });
+      this.vehicle = null;
+      this.clearHud();
+    }
+    if (this.pending?.vehicle === v) this.pending = null;
+    if (this.promptVehicle === v) this.setPrompt(null);
+  }
+
+  /**
+   * Drop all transient player control state without a specific vehicle: pending
+   * enter timer, the F prompt and the HUD read model. Used by save restoration,
+   * where the loaded world may not correspond to the live session's bindings.
+   */
+  resetControlState(): void {
+    this.pending = null;
+    this.setPrompt(null);
+    this.clearHud();
+  }
+
+  /** Shared seat/player teardown for manual exits and forced releases. */
+  private detach(v: Vehicle, opts: { damage: boolean; sound: boolean }): void {
     const g = this.game;
     const speed = v.state.speedMs;
     const door = v.seatDoorPosition(0, this.door);
+    // Clears the seat entry and playerDriven/controls; no-op if already ejected.
     v.exit(g.player.entity);
-    g.player.dismount(door);
-    g.audio.play('vehicle.door.open', { position: door });
+    // The explosion/recycle path may already have dismounted the player; the
+    // Player.dismount guard makes this idempotent.
+    if (g.player.mountedVehicle === v) g.player.dismount(door);
+    if (opts.sound) g.audio.play('vehicle.door.open', { position: door });
     this.vehicle = null;
-    if (speed > I.exitDamageSpeed) g.player.applyDamage({ amount: speed * I.exitDamagePerMs, type: 'fall', source: v });
+    this.clearHud();
+    if (opts.damage && speed > I.exitDamageSpeed) {
+      g.player.applyDamage({ amount: speed * I.exitDamagePerMs, type: 'fall', source: v });
+    }
+  }
+
+  private clearHud(): void {
+    if (this.game.state.vehicle === this.stateInfo) this.game.state.vehicle = null;
   }
 
   /** Called by the system when a vehicle is despawned while the player is inside it. */
   forceExit(v: Vehicle): void {
-    if (this.vehicle === v) this.exitCurrent();
-    if (this.pending?.vehicle === v) this.pending = null;
+    this.releaseVehicle(v);
   }
 
   private honk(v: Vehicle): void {
@@ -181,14 +237,15 @@ export class PlayerControl {
       this.stateInfo.speedKmh = Math.round(v.state.speedMs * 3.6);
       this.stateInfo.health = Math.max(0, Math.round(v.state.health));
       s.vehicle = this.stateInfo;
-    } else if (s.vehicle === this.stateInfo) {
-      s.vehicle = null;
+    } else {
+      this.clearHud();
     }
   }
 
   private setPrompt(text: string | null): void {
     const prompts = this.game.state.prompts;
     if (text === null) {
+      this.promptVehicle = null;
       if (this.promptShown) {
         const idx = prompts.indexOf(this.prompt);
         if (idx >= 0) prompts.splice(idx, 1);

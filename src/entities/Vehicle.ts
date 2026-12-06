@@ -325,10 +325,15 @@ export class Vehicle implements IVehicle {
     if (this.state.health <= 0 && !this.state.onFire && !this.state.exploded) this.ignite();
   }
 
-  /** Health hit zero: burn for `fireSeconds`, then explode. */
+  /** Health hit zero: burn for `fireSeconds`, then explode. Occupants bail out first. */
   ignite(): void {
+    if (this.state.onFire || this.state.exploded || !this.isAlive) return;
     this.state.onFire = true;
     this.fireTimer = C.damage.fireSeconds;
+    // The burning car is already lost: every occupant (the player included) must
+    // leave the seats and playerDriven must clear BEFORE the fire/explosion
+    // destroys the vehicle, so no hanging driving state survives the wreck.
+    this.game.vehicles?.releaseOccupants(this);
   }
 
   explode(): void {

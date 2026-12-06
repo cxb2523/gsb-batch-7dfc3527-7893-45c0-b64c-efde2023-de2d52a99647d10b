@@ -91,7 +91,9 @@ export class VehicleSystem implements GameSystem, IVehiclesPeer {
   despawn(vehicle: IVehicle): void {
     const v = vehicle as Vehicle;
     if (!(v instanceof Vehicle) || !v.isAlive) return;
-    this.control.forceExit(v);
+    // Release occupants and the player's control/HUD binding BEFORE the vehicle
+    // is torn down and returned to the pool, so no holder keeps a dangling seat.
+    this.releaseOccupants(v);
     this.audio.remove(v);
     this.hash.remove(v);
     this.renderer.free(v.slot);
@@ -104,6 +106,32 @@ export class VehicleSystem implements GameSystem, IVehiclesPeer {
     this.game.events.emit('vehicle:despawned', { vehicle: v });
     v.detach();
     this.pool.release(v);
+  }
+
+  /**
+   * Eject every occupant of `v` and synchronize the player side of the chain
+   * (`PlayerControl.vehicle`, pending enter, prompt, `state.vehicle`). Called by
+   * the burn/explosion FX and by {@link despawn}; idempotent.
+   */
+  releaseOccupants(vehicle: IVehicle): void {
+    const v = vehicle as Vehicle;
+    if (!(v instanceof Vehicle) || !v.isAlive) return;
+    // Player binding first: this clears control.vehicle/pending/HUD and dismounts
+    // the player at the door (and emits `vehicle:exited` / `player:dismounted`).
+    this.control.releaseVehicle(v);
+    // Remaining seat occupants are NPCs (companions, scripted passengers). Release
+    // their Ped-side seat state/collider too; a plain `v.exit` would leave the
+    // ped thinking it still rides a (possibly pooled/recycled) vehicle.
+    const occupants = v.state.occupants.slice();
+    for (const o of occupants) {
+      if (o.kind === 'player') continue;
+      const seated = o as Partial<{ exitVehicle: () => void }>;
+      if (typeof seated.exitVehicle === 'function') seated.exitVehicle();
+      else v.exit(o);
+    }
+    // Belt-and-braces: any mount path that set playerDriven without going through
+    // PlayerControl still has to clear the driver flag before destruction.
+    if (v.playerDriven && this.game.systems.has('player')) v.exit(this.game.player.entity);
   }
 
   /** Frees a slot by recycling the farthest idle car (never the player's or an occupied one). */
@@ -250,12 +278,24 @@ export class VehicleSystem implements GameSystem, IVehiclesPeer {
     const d = data as { vehicle?: SavedVehicle | null } | null;
     const s = d?.vehicle;
     if (!s || !isVehicleArchetypeId(s.id) || !this.game.systems.has('player')) return;
-    this.control.exitCurrent();
-    // Restore the car beside the player (who was inside it when saved) rather than on top of them.
+    // A load replaces the live session's ride. Release the current binding and
+    // recycle the car the session still holds; otherwise the pre-load car stays
+    // in the world and the restored car becomes a duplicate/ghost beside it.
+    const mounted = this.game.player.mountedVehicle;
+    const old = this.control.vehicle ?? (mounted instanceof Vehicle ? mounted : null);
+    this.control.resetControlState();
+    if (old && old.isAlive) {
+      this.control.releaseVehicle(old);
+      this.despawn(old);
+    }
+    // Restore the saved car beside the player (who was inside it when saved),
+    // offset just past the door so it is within the normal enter radius.
     const p = this.game.player.position;
-    const right = this.tmp.set(Math.cos(s.heading), 0, -Math.sin(s.heading)).multiplyScalar(3);
-    const ground = this.game.physics.groundHeightAt(p.x + right.x, p.z + right.z) ?? p.y;
-    const v = this.spawn(s.id, { x: p.x + right.x, y: ground + 0.05, z: p.z + right.z }, s.heading, { color: s.color });
+    const right = this.tmp.set(Math.cos(s.heading), 0, -Math.sin(s.heading)).multiplyScalar(2.5);
+    const x = p.x + right.x;
+    const z = p.z + right.z;
+    const ground = this.game.physics.groundHeightAt(x, z) ?? p.y;
+    const v = this.spawn(s.id, { x, y: ground + 0.05, z }, s.heading, { color: s.color });
     v.state.health = Math.max(1, s.health);
   }
 
@@ -292,6 +332,22 @@ export class VehicleSystem implements GameSystem, IVehiclesPeer {
     },
     enterNearest: (): number | null => this.control.enterNearest()?.id ?? null,
     exit: (): void => this.control.exitCurrent(),
+    /** Recycle a live vehicle by entity id (the A2/A3 "recycle the target" trigger). */
+    recycle: (id: unknown): boolean => {
+      const target = this.live.find((v) => v.id === Number(id));
+      if (!target) return false;
+      this.despawn(target);
+      return true;
+    },
+    /** Player-side control/HUD snapshot for lifecycle verification. */
+    control: (): Record<string, unknown> => ({
+      drivingId: this.control.vehicle?.id ?? null,
+      pendingId: (this.control as unknown as { pending: { vehicle: Vehicle } | null }).pending?.vehicle.id ?? null,
+      promptShown: (this.control as unknown as { promptShown: boolean }).promptShown,
+      promptText: (this.control as unknown as { prompt: { text: string } }).prompt.text,
+      hudVehicle: this.game.state.vehicle ? { id: this.game.state.vehicle.id, speedKmh: this.game.state.vehicle.speedKmh } : null,
+      playerMountedId: this.game.player.mountedVehicle?.id ?? null,
+    }),
     explodeCurrent: (): boolean => {
       const v = this.control.vehicle;
       if (!v) return false;

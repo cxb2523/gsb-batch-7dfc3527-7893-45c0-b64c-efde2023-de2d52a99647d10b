@@ -55,6 +55,13 @@ export interface IVehiclesPeer {
     opts?: { color?: number; driver?: VehicleDriver | null; parked?: boolean },
   ): IVehicle;
   despawn(vehicle: IVehicle): void;
+  /**
+   * Eject every seated occupant and synchronously release the player's driving
+   * binding (current car, pending enter, prompt and `state.vehicle` HUD model).
+   * Called before a burning/exploding vehicle is destroyed and when it is recycled.
+   * Idempotent.
+   */
+  releaseOccupants(vehicle: IVehicle): void;
   /** Nearest vehicle the player could enter within `radius` (empty or carjackable). */
   nearestEnterable(pos: V3, radius: number): IVehicle | null;
   /** Fills `out` (cleared first) with vehicles within `radius`; no allocation. */

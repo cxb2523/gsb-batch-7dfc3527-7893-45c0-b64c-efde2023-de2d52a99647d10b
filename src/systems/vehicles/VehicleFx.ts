@@ -54,6 +54,7 @@ function burnOccupants(game: Game, v: Vehicle, dt: number): void {
 /** Fireball, radius damage, occupant ejection, wreck state. */
 export function explodeVehicle(game: Game, v: Vehicle): void {
   const s = v.state;
+  if (s.exploded) return;
   s.exploded = true;
   s.onFire = false;
   s.wrecked = true;
@@ -66,17 +67,22 @@ export function explodeVehicle(game: Game, v: Vehicle): void {
   const byPlayer = v.lastDamageByPlayer;
   const source: Entity | 'player' = byPlayer ? 'player' : v;
 
-  // Eject the occupants before the radius damage so the player takes it on foot.
+  // Snapshot the occupants before the release routine clears the seats.
   const occupants = s.occupants.slice();
+  // Eject ALL occupants (player included) and synchronize PlayerControl / the
+  // HUD read model BEFORE the blast damage and wreck destruction run. This is
+  // the same chokepoint the recycle path uses, so explosion and despawn leave
+  // identical, consistent state.
+  game.vehicles?.releaseOccupants(v);
+
+  // Seat occupants take the blast. NPCs get the one-shot seat kill (routed
+  // through the damage system so `entity:killed` fires once); the player's
+  // point-blank hit is applied here only when the damage system is absent —
+  // otherwise `damage.explode` below applies the single radius hit.
   for (const o of occupants) {
     if (o.kind === 'player' && game.systems.has('player')) {
-      const door = v.seatDoorPosition(0, tmp2);
-      v.exit(o);
-      game.player.dismount(door);
       if (!game.damage) game.player.applyDamage({ amount: D.explosionDamage, type: 'explosion', source });
-    } else {
-      v.exit(o);
-      // Via the damage system so occupant deaths emit `entity:killed` once (it dedupes by id).
+    } else if (o.kind !== 'player') {
       if (isDamageable(o) && !game.damage?.apply(o, { amount: 1000, type: 'explosion', source })) o.applyDamage({ amount: 1000, type: 'explosion', source });
     }
   }
@@ -100,10 +106,8 @@ export function explodeVehicle(game: Game, v: Vehicle): void {
 
 function applyFallbackRadiusDamage(game: Game, v: Vehicle, pos: Vector3, source: Entity | 'player'): void {
   const r = D.explosionRadius;
-  if (game.systems.has('player') && !game.player.isMounted) {
-    const p = game.player.position;
-    if (p.distanceTo(pos) <= r) game.player.applyDamage({ amount: D.explosionDamage, type: 'explosion', source });
-  }
+  // The player was already ejected and took the point-blank seat blast in
+  // `explodeVehicle`; do not apply a second radius hit to them here.
   const vehicles = game.vehicles;
   if (!vehicles) return;
   vehicles.query(pos, r, nearby);
