@@ -321,7 +321,12 @@ export function updateRooms(w: World, dt: number) {
       continue;
     }
     const st = staffed(w, room);
-    if (st) st.busy = room.occupants.some((id) => w.patient(id)?.state === 'inRoom');
+    // busy while any occupant is being served or walking in for an appointment,
+    // so the staff member cannot take a break until every service has finished
+    if (st) st.busy = room.occupants.some((id) => {
+      const occ = w.patient(id);
+      return occ && (occ.state === 'inRoom' || occ.state === 'toRoom');
+    });
     if (!st) {
       const role = ROOMS[room.type].staff;
       if (room.queue.length && role) {
@@ -440,7 +445,8 @@ export function releasePatientsFrom(w: World, what: { room?: Room; item?: Item }
     }
     if (what.item && what.item.type === 'reception' && p.desk === what.item.id) {
       p.desk = -1;
-      p.state = 'queueReception';
+      if (p.state === 'atReception') p.state = 'seekRoom';
+      else p.state = 'queueReception';
       stop(p);
     }
   }

@@ -153,6 +153,39 @@ function unpost(w: World, st: Staff) {
   stop(st);
 }
 
+/**
+ * Release the work post itself (room.staffId and the post spot claim) while
+ * remembering the assignment in st.post, so a break or training can end with a
+ * return to the same post. Does not touch the seat the mover is standing on.
+ */
+function vacatePost(w: World, st: Staff) {
+  const ps = postSpot(w, st);
+  if (ps && ps.item.claims[ps.idx] === st.id) ps.item.claims[ps.idx] = -1;
+  if (st.post >= 0) {
+    const room = w.room(st.post);
+    if (room && room.staffId === st.id) room.staffId = -1;
+  }
+  st.busy = false;
+}
+
+/** Forget a post that has disappeared (room/item sold) without releasing the current rest/study seat. */
+function forgetPost(w: World, st: Staff) {
+  st.job = null;
+  if (st.post >= 0) {
+    const room = w.room(st.post);
+    if (room && room.staffId === st.id) room.staffId = -1;
+  } else if (st.post < -1) {
+    const it = w.item(-st.post - 1);
+    if (it) {
+      const idx = ITEMS[it.type].spots.findIndex((sp) => sp.kind === 'staff');
+      if (idx >= 0 && it.claims[idx] === st.id) it.claims[idx] = -1;
+    }
+  }
+  st.post = -1;
+  st.busy = false;
+  st.trainLeft = 0;
+}
+
 function freeSpot(w: World, kind: 'rest' | 'study', roomType: 'staffRoom' | 'training', st: Staff): { item: Item; idx: number } | null {
   let best: { item: Item; idx: number } | null = null;
   let bestD = Infinity;
@@ -172,25 +205,59 @@ function freeSpot(w: World, kind: 'rest' | 'study', roomType: 'staffRoom' | 'tra
   return best;
 }
 
-/** Leave the post spot without giving up the post, and walk to `target`. */
+/**
+ * Leave the post spot without giving up the post assignment (st.post is kept),
+ * and walk to `target`. The post is marked unstaffed immediately so no patient
+ * is called in while this staff member is away. Returns false if unreachable,
+ * leaving every claim exactly as it was.
+ */
 function stepAway(w: World, st: Staff, target: { item: Item; idx: number }, state: Staff['state']) {
+  const rememberedPost = st.post;
   const cur = st.spot ? w.item(st.spot.item) : undefined;
-  if (cur && st.spot) {
-    const sp = itemSpots(cur)[st.spot.idx];
+  const oldSpot = st.spot;
+  if (cur && oldSpot) {
+    const sp = itemSpots(cur)[oldSpot.idx];
     st.x = sp.ax;
     st.z = sp.az;
   }
   st.pose = 'stand';
-  target.item.claims[target.idx] = st.id;
-  st.spot = { item: target.item.id, idx: target.idx };
   const ts = spotOf(target.item, target.idx);
   if (!goTo(w.grid, st, ts.ax, ts.az)) {
-    target.item.claims[target.idx] = -1;
-    st.spot = null;
+    // unreachable: restore the spot linkage rather than leak a half-claim
+    if (cur && oldSpot) st.spot = oldSpot;
     return false;
   }
+  // the route exists: release the old spot and the post, then reserve the target
+  if (cur && oldSpot && cur.claims[oldSpot.idx] === st.id) cur.claims[oldSpot.idx] = -1;
+  vacatePost(w, st);
+  st.post = rememberedPost;
+  target.item.claims[target.idx] = st.id;
+  st.spot = { item: target.item.id, idx: target.idx };
   st.state = state;
   return true;
+}
+
+/**
+ * Reclaim the remembered post after a break or training. Returns true when the
+ * staff member is walking back to it; false (and clears the post) when the
+ * post room/item is gone or already staffed by someone else.
+ */
+function returnToPost(w: World, st: Staff): boolean {
+  const ps = postSpot(w, st);
+  if (ps && ps.item.claims[ps.idx] === -1) {
+    if (st.post >= 0) {
+      const room = w.room(st.post);
+      if (room && room.staffId === -1) room.staffId = st.id;
+    }
+    ps.item.claims[ps.idx] = st.id;
+    st.spot = { item: ps.item.id, idx: ps.idx };
+    const sp = spotOf(ps.item, ps.idx);
+    if (goTo(w.grid, st, sp.ax, sp.az)) return true;
+    if (ps.item.claims[ps.idx] === st.id) ps.item.claims[ps.idx] = -1;
+    st.spot = null;
+  }
+  unpost(w, st);
+  return false;
 }
 
 /** +1 xp per completed service; every XP_PER_STAR earns a star and a raise. */
@@ -212,13 +279,18 @@ export function trainStaff(w: World, id: number): CommandResult {
   if (!st || st.state === 'leaving') return { ok: false, reason: 'no such staff' };
   if (st.state === 'toTraining' || st.state === 'training') return { ok: false, reason: 'already training' };
   if (st.skill >= 5) return { ok: false, reason: 'already a five-star expert' };
+  if (st.busy) return { ok: false, reason: 'finish the current patient first' };
   if (!s.rooms.some((r) => r.type === 'training')) return { ok: false, reason: 'build a Training Room first' };
   const desk = freeSpot(w, 'study', 'training', st);
   if (!desk) return { ok: false, reason: 'the Training Room is full' };
   const cost = TRAIN_COST_PER_STAR * st.skill;
   if (s.money < cost) return { ok: false, reason: 'not enough money' };
-  unpost(w, st);
-  if (!stepAway(w, st, desk, 'toTraining')) { st.state = 'idle'; return { ok: false, reason: 'cannot reach the Training Room' }; }
+  // stepAway frees the post but keeps st.post so the doctor can return to it
+  if (!stepAway(w, st, desk, 'toTraining')) {
+    unpost(w, st);
+    st.state = 'idle';
+    return { ok: false, reason: 'cannot reach the Training Room' };
+  }
   s.money -= cost;
   s.stats.spent += cost;
   s.monthStats.spent += cost;
@@ -234,16 +306,30 @@ function quit(w: World, st: Staff) {
   w.emit({ type: 'toast', tone: 'bad', text: `${st.name} quit, completely exhausted. A Staff Room keeps people going.` });
 }
 
-/** Free any staff working in a room or at an item that is about to disappear. */
+/**
+ * Free any staff tied to a room or item that is about to disappear.
+ * A staff member whose *post* is sold keeps their rest/study seat (the break
+ * simply has nowhere to return to); staff sitting inside the sold facility are
+ * fully detached so no claim references a deleted item.
+ */
 export function releaseStaffFrom(w: World, what: { room?: Room; item?: Item }) {
   for (const st of w.state.staff) {
-    const inRoom = what.room && st.post === what.room.id;
-    const atItem = what.item && (st.spot?.item === what.item.id || st.post === -what.item.id - 1);
-    const roomItem = what.room && st.spot && what.room.items.includes(st.spot.item);
-    if (inRoom || atItem || roomItem) {
+    if (st.state === 'leaving') continue;
+    const postRoom = what.room && st.post === what.room.id;
+    const postItem = what.item && st.post === -what.item.id - 1;
+    const seatGone =
+      (what.item && st.spot?.item === what.item.id) ||
+      (what.room && st.spot && what.room.items.includes(st.spot.item));
+
+    if (seatGone) {
+      // the seat itself is being deleted: drop everything and reassign later
       unpost(w, st);
-      if (st.state !== 'leaving') st.state = 'idle';
+      st.state = 'idle';
       st.trainLeft = 0;
+    } else if (postRoom || postItem) {
+      // post gone, rest/study seat still stands: finish the break, then go idle
+      forgetPost(w, st);
+      if (st.state === 'toPost' || st.state === 'atPost' || st.state === 'idle') st.state = 'idle';
     }
   }
 }
@@ -271,13 +357,25 @@ function findPost(w: World, st: Staff): { room: Room | null; item: Item; idx: nu
   return best;
 }
 
-/** Head for a free Staff Room seat. Returns false if there is none. */
+/**
+ * Head for a free Staff Room seat. Returns false if there is none.
+ * Staff actively serving a patient stay at the post until the service ends.
+ */
 export function tryBreak(w: World, st: Staff): boolean {
+  if (st.busy) return false;
   if (st.energy >= BREAK_AT) return false;
   const rest = freeSpot(w, 'rest', 'staffRoom', st);
   if (rest && stepAway(w, st, rest, 'toBreak')) return true;
   if (st.energy < 10) w.hint('noStaffRoom', 'Your staff are exhausted and slowing down. Build a Staff Room!', 'warn', 60);
   return false;
+}
+
+/** A front-desk assistant with a patient at the counter cannot walk off yet. */
+function deskBusy(w: World, st: Staff): boolean {
+  if (st.post >= -1) return false;
+  const desk = w.item(-st.post - 1);
+  if (!desk) return false;
+  return w.state.patients.some((p) => p.desk === desk.id && (p.state === 'atReception' || p.state === 'queueReception'));
 }
 
 function needs(w: World, st: Staff, dt: number) {
@@ -334,13 +432,18 @@ export function updateStaff(w: World, dt: number) {
         break;
       }
       case 'atPost': {
-        if (!st.busy) tryBreak(w, st);
+        if (!st.busy && !deskBusy(w, st)) tryBreak(w, st);
         break;
       }
       case 'toBreak':
       case 'toTraining': {
         const it = st.spot ? w.item(st.spot.item) : undefined;
-        if (!it || !st.spot) { unpost(w, st); st.state = 'idle'; break; }
+        if (!it || !st.spot) {
+          // the destination facility vanished mid-walk
+          forgetPost(w, st);
+          st.state = 'idle';
+          break;
+        }
         if (step(w.grid, st, dt)) {
           hop(st, spotOf(it, st.spot.idx));
           st.state = st.state === 'toBreak' ? 'onBreak' : 'training';
@@ -350,15 +453,7 @@ export function updateStaff(w: World, dt: number) {
       case 'onBreak': {
         if (st.energy >= BREAK_DONE) {
           releaseSpot(w, st);
-          const ps = postSpot(w, st);
-          if (ps && ps.item.claims[ps.idx] === st.id) {
-            st.spot = { item: ps.item.id, idx: ps.idx };
-            const sp = spotOf(ps.item, ps.idx);
-            st.state = goTo(w.grid, st, sp.ax, sp.az) ? 'toPost' : 'idle';
-          } else {
-            unpost(w, st);
-            st.state = 'idle';
-          }
+          st.state = returnToPost(w, st) ? 'toPost' : 'idle';
         }
         break;
       }
@@ -369,7 +464,7 @@ export function updateStaff(w: World, dt: number) {
           st.skill = Math.min(5, st.skill + 1);
           st.salary = salaryFor(st.role, st.skill);
           releaseSpot(w, st);
-          st.state = 'idle';
+          st.state = returnToPost(w, st) ? 'toPost' : 'idle';
           w.emit({ type: 'trained', id: st.id, skill: st.skill });
         }
         break;
