@@ -53,7 +53,7 @@
     "lint": "ultracite check .",
     "lint:fix": "ultracite fix .",
     "prepack": "bun --no-env-file run check",
-    "test": "bun --no-env-file test --timeout 0 tests/agent-surface.test.ts tests/browser-gpu.test.ts tests/browser-runtime.test.ts tests/cli.test.ts tests/frame-schedule.test.ts tests/installation-diagnostics.test.ts tests/react-renderer.test.ts tests/source-bundle.test.ts tests/session-store.test.ts tests/session.test.ts tests/session-gpu.test.ts tests/session-cli.test.ts",
+    "test": "bun --no-env-file test --timeout 0 tests/agent-surface.test.ts tests/browser-gpu.test.ts tests/browser-runtime.test.ts tests/cli.test.ts tests/frame-schedule.test.ts tests/installation-diagnostics.test.ts tests/react-renderer.test.ts tests/source-bundle.test.ts tests/session-store.test.ts tests/session.test.ts tests/session-gpu.test.ts tests/session-cli.test.ts tests/three-backend.test.ts",
     "test:cli": "bun --no-env-file test --timeout 0 tests/cli.test.ts",
     "test:compiled": "bun --no-env-file tests/compiled-cli-smoke.ts",
     "typecheck": "tsc --noEmit"

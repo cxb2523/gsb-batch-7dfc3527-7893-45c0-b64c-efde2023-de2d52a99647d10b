@@ -41,7 +41,10 @@ export function reactDriverSource(
     };
     if (selected === undefined) {
       window.__UISCENE_ERROR__ =
-        "Requested export ${input.exportName.replaceAll('"', '\\"')} not found in ${input.entry.replaceAll('"', '\\"')}";
+        "Requested export " +
+        ${JSON.stringify(input.exportName)} +
+        " not found in " +
+        ${JSON.stringify(input.entry)};
     } else {
       try {
         const variantProps = ${JSON.stringify(variantProps)};
@@ -89,7 +92,9 @@ export function reactDriverSource(
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         window.__UISCENE_ERROR__ =
-          "React export ${input.exportName.replaceAll('"', '\\"')} failed to render with the provided props: " +
+          "React export " +
+          ${JSON.stringify(input.exportName)} +
+          " failed to render with the provided props: " +
           detail +
           ". Supply the component fixture with --props <file>; the reported property name identifies the nearest missing access.";
       }

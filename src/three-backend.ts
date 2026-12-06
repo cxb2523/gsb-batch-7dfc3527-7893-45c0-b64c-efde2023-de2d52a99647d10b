@@ -1,4 +1,16 @@
 import type { Page } from "playwright-core";
+import {
+  canvasFormatIsBlueFirst,
+  paddedBytesPerRow,
+  readWebGpuTextureToCanvas,
+  restoreRgbaPixel,
+} from "./webgpu-readback.js";
+import {
+  createWebGpuSession,
+  type SessionHandle,
+  type WebGpuReadbackPrimitives,
+  type WebGpuSessionEnvironment,
+} from "./webgpu-session.js";
 
 export type ThreeBackend = "webgl" | "webgpu";
 
@@ -44,6 +56,78 @@ export type ThreePipelineInfo = {
   toneMappingExposure: number;
 };
 
+type SessionRuntime = {
+  getState: () => {
+    adapter: GPUAdapter | null;
+    device: GPUDevice | null;
+  };
+  resolveHandle: () => Promise<SessionHandle>;
+  teardown: () => void;
+};
+
+/**
+ * Serializes the imported readback/session factories into the fixture page.
+ * Playwright can only move self-contained functions across the boundary; the
+ * readback helpers are rebuilt in one namespace object and handed to the
+ * session factory as explicit primitives, so the browser executes exactly the
+ * code covered by the local stub tests.
+ */
+async function installWebGpuFactories(page: Page): Promise<void> {
+  await page.evaluate(
+    (factories) => {
+      if (Reflect.has(window, factories.namespace)) {
+        return;
+      }
+      const primitives: WebGpuReadbackPrimitives = {
+        canvasFormatIsBlueFirst: new Function(
+          `return (${factories.readback.canvasFormatIsBlueFirst})`
+        )(),
+        paddedBytesPerRow: new Function(
+          `return (${factories.readback.paddedBytesPerRow})`
+        )(),
+        readWebGpuTextureToCanvas: new Function(
+          `return (${factories.readback.readWebGpuTextureToCanvas})`
+        )(),
+        restoreRgbaPixel: new Function(
+          `return (${factories.readback.restoreRgbaPixel})`
+        )(),
+      };
+      const sessionFactory = new Function(
+        "primitives",
+        `return (${factories.sessionFactory})`
+      )(primitives) as typeof createWebGpuSession;
+      Reflect.set(window, factories.namespace, {
+        createWebGpuSession: sessionFactory,
+        primitives,
+      });
+    },
+    {
+      namespace: "__SCENEPROOF_WEBGPU__",
+      readback: {
+        canvasFormatIsBlueFirst: canvasFormatIsBlueFirst.toString(),
+        paddedBytesPerRow: paddedBytesPerRow.toString(),
+        readWebGpuTextureToCanvas: readWebGpuTextureToCanvas.toString(),
+        restoreRgbaPixel: restoreRgbaPixel.toString(),
+      },
+      sessionFactory: createWebGpuSession.toString(),
+    }
+  );
+}
+
+/**
+ * Releases a SceneProof-owned WebGPU session after a failed view. Renderer
+ * disposal destroys the shared device; the cached session makes the operation
+ * idempotent so neither success nor failure can leak GPU resources.
+ */
+export async function releaseThreeWebGpuSession(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const runtime = Reflect.get(window, "__UISCENE_THREE__") as
+      | { webgpuSession?: SessionRuntime }
+      | undefined;
+    return runtime?.webgpuSession?.teardown();
+  });
+}
+
 /**
  * Installs backend policy into a prepared fixture without initializing a GPU
  * renderer. WebGPU initialization and the first render must share the consuming
@@ -53,6 +137,7 @@ export async function ensureThreeRenderer(
   page: Page,
   requested: ThreeBackend
 ): Promise<void> {
+  await installWebGpuFactories(page);
   // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: This serialized browser boundary owns backend selection, strict compatibility, initialization, and provenance as one atomic policy.
   await page.evaluate((requestedBackend) => {
     const runtime = Reflect.get(window, "__UISCENE_THREE__") as
@@ -67,6 +152,7 @@ export async function ensureThreeRenderer(
               | import("three/webgpu").WebGPURenderer;
             scene: import("three").Scene;
           };
+          webgpuSession?: SessionRuntime;
         }
       | undefined;
     if (!runtime) {
@@ -148,40 +234,76 @@ export async function ensureThreeRenderer(
     }
 
     runtime.requestedBackend = requestedBackend;
+
+    // SceneProof-owned WebGPU sessions request the adapter and device once and
+    // reuse one renderer across every view in the fixture lifecycle.
+    if (requestedBackend === "webgpu" && !supplied) {
+      const factories = Reflect.get(window, "__SCENEPROOF_WEBGPU__") as {
+        createWebGpuSession: typeof createWebGpuSession;
+        primitives: WebGpuReadbackPrimitives;
+      };
+      runtime.webgpuSession = factories.createWebGpuSession({
+        environment: {
+          createWebGpuRenderer: async (descriptor: {
+            alpha: boolean;
+            antialias: boolean;
+            device?: GPUDevice;
+          }) => {
+            const renderer = new WebGPURenderer(descriptor);
+            await renderer.init();
+            return renderer as unknown as Awaited<
+              ReturnType<WebGpuSessionEnvironment["createWebGpuRenderer"]>
+            >;
+          },
+          document,
+          gpu: navigator.gpu as GPU,
+        },
+        primitives: factories.primitives,
+        requested: requestedBackend,
+      });
+    }
+
     // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: Renderer construction and post-init backend provenance must remain one browser-task transaction for WebGPU validity.
     runtime.ensureRenderer = async () => {
       const ownsRenderer = !supplied;
-      const requestedAdapter =
-        requestedBackend === "webgpu" && !supplied
-          ? await navigator.gpu?.requestAdapter({
-              powerPreference: "high-performance",
-            })
-          : null;
-      if (requestedBackend === "webgpu" && !supplied && !requestedAdapter) {
-        throw new Error(
-          "WebGPU was requested, but Chromium did not provide a GPU adapter. Run sceneproof doctor or request --three-backend webgl."
-        );
+
+      if (requestedBackend === "webgpu" && ownsRenderer) {
+        const session = runtime.webgpuSession;
+        if (!session) {
+          throw new Error("WebGPU session was not initialized.");
+        }
+        const handle = await session.resolveHandle();
+        const webgpuRenderer =
+          handle.renderer as import("three/webgpu").WebGPURenderer;
+        return {
+          captureCanvas: handle.captureCanvas,
+          graphics: handle.graphics,
+          ownsRenderer,
+          pipeline: (draw) => ({
+            drawOwner: draw ? "fixture" : "sceneproof",
+            outputColorSpace: String(webgpuRenderer.outputColorSpace),
+            rendererOwner: "sceneproof",
+            toneMapping:
+              Object.entries(THREE).find(
+                ([key, value]) =>
+                  key.endsWith("ToneMapping") &&
+                  value === webgpuRenderer.toneMapping
+              )?.[0] ?? String(webgpuRenderer.toneMapping),
+            toneMappingExposure: webgpuRenderer.toneMappingExposure,
+          }),
+          renderer: webgpuRenderer,
+          renderFrame:
+            handle.renderFrame as BrowserRendererHandle["renderFrame"],
+        };
       }
-      const requestedDevice = requestedAdapter
-        ? await requestedAdapter.requestDevice({
-            requiredFeatures: [
-              ...requestedAdapter.features,
-            ] as GPUFeatureName[],
-          })
-        : null;
+
       const renderer =
         supplied ??
-        (requestedBackend === "webgpu"
-          ? new WebGPURenderer({
-              alpha: true,
-              antialias: true,
-              ...(requestedDevice ? { device: requestedDevice } : {}),
-            })
-          : new THREE.WebGLRenderer({
-              alpha: true,
-              antialias: true,
-              preserveDrawingBuffer: true,
-            }));
+        new THREE.WebGLRenderer({
+          alpha: true,
+          antialias: true,
+          preserveDrawingBuffer: true,
+        });
 
       if (!renderer.domElement.isConnected) {
         (document.getElementById("uiscene-root") ?? document.body).append(
@@ -189,30 +311,11 @@ export async function ensureThreeRenderer(
         );
       }
 
-      if (Reflect.get(renderer, "isWebGPURenderer") === true) {
-        await (renderer as import("three/webgpu").WebGPURenderer).init();
-      }
-
       let graphics: GraphicsInfo;
       if (Reflect.get(renderer, "isWebGPURenderer") === true) {
-        const webgpuRenderer =
-          renderer as import("three/webgpu").WebGPURenderer;
-        const backend = webgpuRenderer.backend as unknown as {
-          isWebGPUBackend?: boolean;
-        };
-        if (backend.isWebGPUBackend !== true) {
-          if (ownsRenderer) {
-            webgpuRenderer.dispose();
-          }
-          throw new Error(
-            "WebGPU was requested, but Three.js fell back to WebGL2. SceneProof refuses silent backend fallback; run sceneproof doctor and use --three-backend webgl when WebGPU is unavailable."
-          );
-        }
-        const adapter =
-          requestedAdapter ??
-          (await navigator.gpu?.requestAdapter({
-            powerPreference: "high-performance",
-          }));
+        const adapter = await navigator.gpu?.requestAdapter({
+          powerPreference: "high-performance",
+        });
         const text = (value: unknown): string | null =>
           typeof value === "string" && value.length > 0 ? value : null;
         const architecture = text(adapter?.info.architecture);
@@ -272,66 +375,7 @@ export async function ensureThreeRenderer(
       }
 
       return {
-        // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: WebGPU readback must own padded GPU rows, channel order, resource cleanup, and the WebGL identity path behind one capture contract.
-        captureCanvas: async () => {
-          if (graphics.actual === "webgl") {
-            return renderer.domElement;
-          }
-          const webgpuRenderer =
-            renderer as import("three/webgpu").WebGPURenderer;
-          const backend = webgpuRenderer.backend as unknown as {
-            context: GPUCanvasContext;
-            device: GPUDevice;
-          };
-          const { height, width } = webgpuRenderer.domElement;
-          const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
-          const texture = backend.context.getCurrentTexture();
-          const readBuffer = backend.device.createBuffer({
-            size: bytesPerRow * height,
-            usage: 0x08 + 0x01, // COPY_DST + MAP_READ
-          });
-          const encoder = backend.device.createCommandEncoder();
-          encoder.copyTextureToBuffer(
-            { texture },
-            { buffer: readBuffer, bytesPerRow },
-            { height, width }
-          );
-          backend.device.queue.submit([encoder.finish()]);
-          await readBuffer.mapAsync(0x01); // READ
-          const mapped = new Uint8Array(readBuffer.getMappedRange());
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          const context = canvas.getContext("2d");
-          if (!context) {
-            readBuffer.unmap();
-            readBuffer.destroy();
-            throw new Error(
-              "A 2D canvas is required to capture WebGPU evidence."
-            );
-          }
-          const image = context.createImageData(width, height);
-          const blueFirst = navigator.gpu
-            .getPreferredCanvasFormat()
-            .startsWith("bgra");
-          for (let y = 0; y < height; y += 1) {
-            const sourceRow = y * bytesPerRow;
-            const targetRow = y * width * 4;
-            for (let x = 0; x < width; x += 1) {
-              const source = sourceRow + x * 4;
-              const target = targetRow + x * 4;
-              image.data[target] = mapped[source + (blueFirst ? 2 : 0)] ?? 0;
-              image.data[target + 1] = mapped[source + 1] ?? 0;
-              image.data[target + 2] =
-                mapped[source + (blueFirst ? 0 : 2)] ?? 0;
-              image.data[target + 3] = mapped[source + 3] ?? 0;
-            }
-          }
-          readBuffer.unmap();
-          readBuffer.destroy();
-          context.putImageData(image, 0, 0);
-          return canvas;
-        },
+        captureCanvas: async () => renderer.domElement,
         graphics,
         ownsRenderer,
         pipeline: (draw) => ({
@@ -350,11 +394,6 @@ export async function ensureThreeRenderer(
           if (draw) {
             await draw({ camera, renderer, scene, viewport });
             return;
-          }
-          if (graphics.actual === "webgpu") {
-            await (
-              renderer as import("three/webgpu").WebGPURenderer
-            ).compileAsync(scene, camera);
           }
           renderer.render(scene, camera);
         },

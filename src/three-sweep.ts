@@ -121,7 +121,10 @@ function sweepDriverSource(
         };
         if (typeof factory !== "function") {
           throw new Error(
-            "Requested export ${options.exportName.replaceAll('"', '\\"')} not found or is not a scene factory in ${options.entry.replaceAll('"', '\\"')}"
+            "Requested export " +
+              ${JSON.stringify(options.exportName)} +
+              " not found or is not a scene factory in " +
+              ${JSON.stringify(options.entry)}
           );
         }
         const variantProps = ${JSON.stringify(variantProps)};

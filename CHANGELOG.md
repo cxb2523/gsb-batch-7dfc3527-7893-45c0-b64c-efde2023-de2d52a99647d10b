@@ -13,6 +13,8 @@
 ### Fixed
 
 - `session --resume` reuses committed frames only when the incoming rows match all of them, in order, with the same crop; it no longer reuses frames from a different crop, reports success when rows end early, or captures before detecting a non-prefix checkpoint.
+- WebGPU `--context-pair` now renders both views against one shared adapter, device, and renderer instead of re-requesting them per view. Per-readback GPU buffers are unmapped and destroyed on every path (success, mapping/command failure, and 2D canvas creation failure), pixels are restored to rgba honoring the canvas preferred format so BGRA storage no longer swaps red and blue, and a failed view tears down the shared GPU session and forces the aggregate `execution`/`success` to failed. WebGL behavior is unchanged.
+- Browser-driver error strings now embed entry paths and export names through `JSON.stringify`, so Windows backslashes (for example `D:\workspace\69851`) no longer produce illegal octal-escape sequences that broke the esbuild bundle.
 
 ### Changed
 

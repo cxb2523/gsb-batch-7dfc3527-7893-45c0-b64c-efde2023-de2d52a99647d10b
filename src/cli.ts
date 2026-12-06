@@ -1383,10 +1383,19 @@ renderOptions(
             "--context-pair cannot be combined with frames, references, sweeps, compare, or silhouette."
           );
         }
-        output(await renderThreeContextPair({ ...common, out }), {
+        const contextPairReport = await renderThreeContextPair({
+          ...common,
+          out,
+        });
+        output(contextPairReport, {
           command: "render",
           visual: true,
         });
+        // A failed view is reported as a structured failure manifest, not a
+        // thrown crash; the process must still exit non-zero.
+        if (!contextPairReport.success) {
+          process.exitCode = 1;
+        }
         return;
       }
       if (raw.referenceSet) {

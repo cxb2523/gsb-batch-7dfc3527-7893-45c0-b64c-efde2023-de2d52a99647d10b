@@ -99,7 +99,10 @@ export async function probeRenderer(
         try {
           if (typeof selected !== "function") {
             throw new Error(
-              "Requested export ${input.exportName.replaceAll('"', '\\"')} not found in ${input.entry.replaceAll('"', '\\"')}"
+              "Requested export " +
+                ${JSON.stringify(input.exportName)} +
+                " not found in " +
+                ${JSON.stringify(input.entry)}
             );
           }
           if (selected.sceneproofRenderer === "three") {
@@ -132,7 +135,9 @@ export async function probeRenderer(
               return;
             }
             throw new Error(
-              "Renderer auto-detection could not safely invoke export ${input.exportName.replaceAll('"', '\\"')}: " +
+              "Renderer auto-detection could not safely invoke export " +
+                ${JSON.stringify(input.exportName)} +
+                ": " +
                 message +
                 ". Rerun with --renderer react or --renderer three."
             );

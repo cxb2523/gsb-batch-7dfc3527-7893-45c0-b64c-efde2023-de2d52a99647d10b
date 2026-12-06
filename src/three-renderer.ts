@@ -679,7 +679,10 @@ export function driverSource(input: ThreeOptions): string {
         };
         if (typeof factory !== "function") {
           throw new Error(
-            "Requested export ${input.exportName.replaceAll('"', '\\"')} not found or is not a scene factory in ${input.entry.replaceAll('"', '\\"')}"
+            "Requested export " +
+              ${JSON.stringify(input.exportName)} +
+              " not found or is not a scene factory in " +
+              ${JSON.stringify(input.entry)}
           );
         }
         const result = await factory({
