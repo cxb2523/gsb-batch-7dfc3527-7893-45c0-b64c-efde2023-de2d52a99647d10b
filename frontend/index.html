@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Seedreal Shader Studio</title>
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app" class="app">
+  <header class="topbar">
+    <div class="brand">
+      <img src="assets/logo.svg" alt="" width="28" height="28">
+      <span class="wordmark">SEEDREAL</span>
+      <span class="edition">Shader Studio</span>
+    </div>
+    <div class="clip-title" id="clipTitle" aria-live="polite" data-i18n="app.loading">Lädt…</div>
+    <div class="top-actions">
+      <div class="seg lang-seg" id="langSeg" role="group" data-i18n-aria="top.lang.aria" aria-label="Sprache wählen">
+        <button type="button" data-lang="de" aria-pressed="true">DE</button>
+        <button type="button" data-lang="en" aria-pressed="false">EN</button>
+      </div>
+      <button class="btn ghost" id="btnOpen" data-i18n-title="top.open.title" title="Projektdatei (JSON) öffnen">
+        <svg><use href="#i-open"/></svg><span data-i18n="top.open">Öffnen</span>
+      </button>
+      <button class="btn ghost" id="btnSave" data-i18n-title="top.save.title" title="Projekt als JSON speichern">
+        <svg><use href="#i-save"/></svg><span data-i18n="top.save">Speichern</span>
+      </button>
+      <button class="btn ghost" id="btnHtml" data-i18n-title="top.html.title" title="Als eigenständige WebGL-HTML-Datei exportieren">
+        <svg><use href="#i-code"/></svg><span id="btnHtmlLabel">HTML Demo</span>
+      </button>
+      <button class="btn primary" id="btnExport" data-i18n-title="top.export.title" title="MP4 Video mit Musik exportieren">
+        <svg><use href="#i-film"/></svg><span data-i18n="top.export">MP4 Export</span>
+      </button>
+      <input type="file" id="fileOpen" accept=".json,application/json" hidden>
+    </div>
+  </header>
+
+  <aside class="panel generate" data-i18n-aria="panel.generator" aria-label="Generator">
+    <section class="block">
+      <h2 class="label" data-i18n="gen.seed">Seed &amp; Zufall</h2>
+      <div class="seed-row">
+        <input id="seedInput" class="field mono" type="number" min="1" max="2147483646" step="1" aria-label="Seed">
+        <button class="btn secondary square" id="btnRandomSeed" data-i18n-title="gen.randomSeed.title" title="Zufälliger Seed"><svg><use href="#i-dice"/></svg></button>
+        <button class="btn secondary square" id="btnApplySeed" data-i18n-title="gen.applySeed.title" title="Seed anwenden"><svg><use href="#i-enter"/></svg></button>
+      </div>
+      <button class="btn primary wide big" id="btnNewClip">
+        <svg><use href="#i-spark"/></svg><span data-i18n="gen.newClip">Neuer Zufalls-Clip</span>
+      </button>
+      <div class="split">
+        <button class="btn secondary" id="btnNewShader" data-i18n-title="gen.newShader.title" title="Neuer GLSL-Shader, Musik bleibt gleich">
+          <svg><use href="#i-eye"/></svg><span data-i18n="gen.newShader">Neuer Shader</span>
+        </button>
+        <button class="btn secondary" id="btnMutate" data-i18n-title="gen.mutate.title" title="Aktuellen Shader leicht mutieren">
+          <svg><use href="#i-mutate"/></svg><span data-i18n="gen.mutate">Mutieren</span>
+        </button>
+      </div>
+      <div class="split">
+        <button class="btn secondary" id="btnNewMusic" data-i18n-title="gen.newMusic.title" title="Neue prozedurale Musik generieren">
+          <svg><use href="#i-note"/></svg><span data-i18n="gen.newMusic">Neue Musik</span>
+        </button>
+        <button class="btn secondary" id="btnUploadQuick" data-i18n-title="gen.uploadSong.title" title="Eigenen Song (MP3/WAV/OGG/FLAC) hochladen">
+          <svg><use href="#i-upload"/></svg><span data-i18n="gen.uploadSong">Song laden</span>
+        </button>
+        <input type="file" id="fileAudioQuick" accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a" hidden>
+      </div>
+      <div class="split">
+        <button class="btn secondary" id="btnPrev" data-i18n-title="gen.prev.title" title="Vorheriger Clip"><svg><use href="#i-undo"/></svg><span data-i18n="gen.prev">Zurück</span></button>
+        <button class="btn secondary" id="btnNext" data-i18n-title="gen.next.title" title="Nächster Clip"><svg><use href="#i-redo"/></svg><span data-i18n="gen.next">Vor</span></button>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2 class="label" data-i18n="gen.tier">Demoscene-Klasse</h2>
+        <span class="tier-tag mono" id="tierTag">16K · Demo</span>
+      </div>
+      <div class="seg tier-seg" id="tierSeg">
+        <button type="button" data-tier="1k" aria-pressed="false">1K</button>
+        <button type="button" data-tier="4k" aria-pressed="false">4K</button>
+        <button type="button" data-tier="16k" aria-pressed="true">16K</button>
+        <button type="button" data-tier="64k" aria-pressed="false">64K</button>
+      </div>
+      <p class="hint" id="tierHint" data-i18n="gen.tierHint">Mehr Layer, Licht, Partikel &amp; vollerer Sound pro Klasse.</p>
+    </section>
+
+    <section class="block">
+      <h2 class="label" data-i18n="gen.keep">Beim Würfeln behalten</h2>
+      <div class="keeps" id="keeps">
+        <button class="chip" data-lock="family" aria-pressed="false"><i></i><span data-i18n="lock.family">Stil</span></button>
+        <button class="chip" data-lock="colors" aria-pressed="false"><i></i><span data-i18n="lock.colors">Farben</span></button>
+        <button class="chip" data-lock="music" aria-pressed="false"><i></i><span data-i18n="lock.music">Musik</span></button>
+        <button class="chip" data-lock="reactivity" aria-pressed="false"><i></i><span data-i18n="lock.reactivity">Reaktion</span></button>
+      </div>
+    </section>
+
+    <section class="block">
+      <h2 class="label" data-i18n="gen.family">Shader-Familie</h2>
+      <div class="select">
+        <select id="familyFilter"></select>
+      </div>
+    </section>
+
+    <section class="block grow">
+      <div class="block-head">
+        <h2 class="label" data-i18n="gen.gallery">Zufalls-Galerie</h2>
+        <button class="btn tiny secondary" id="btnRefreshGallery" data-i18n-title="gen.galleryRefresh.title" title="9 neue zufällige Shader sofort rendern">
+          <svg><use href="#i-refresh"/></svg><span data-i18n="gen.galleryRefresh">Neu</span>
+        </button>
+      </div>
+      <div class="gallery" id="gallery"></div>
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2 class="label" data-i18n="gen.favorites">Favoriten</h2>
+        <button class="btn tiny secondary" id="btnFav" data-i18n-title="gen.favSave.title" title="Aktuellen Clip speichern">
+          <svg><use href="#i-star"/></svg><span data-i18n="gen.favSave">Merken</span>
+        </button>
+      </div>
+      <div class="favs" id="favs"><p class="hint" data-i18n="gen.favEmpty">Noch keine Favoriten.</p></div>
+    </section>
+  </aside>
+
+  <main class="stage" id="stage">
+    <div class="viewport" id="viewport">
+      <div class="frame" id="frame">
+        <canvas id="view"></canvas>
+        <canvas id="hdrView" class="hdr-canvas" hidden></canvas>
+        <div class="hud-left" id="hudLeft">
+          <span id="hudShader" class="pill">Apollonian</span>
+          <span id="hudBytes" class="pill mono">0 B GLSL</span>
+          <span id="hudFps" class="pill mono ok">60 FPS</span>
+          <button type="button" id="hudHdr" class="pill mono hdr interactive" hidden>HDR10</button>
+        </div>
+        <div class="hud-meters" id="hudMeters" data-i18n-title="hud.meters.title" title="Live Audio-Reaktion (Bass / Mid / High / Beat)">
+          <div class="meter"><i id="mBass"></i><span>B</span></div>
+          <div class="meter"><i id="mMid"></i><span>M</span></div>
+          <div class="meter"><i id="mHigh"></i><span>H</span></div>
+          <div class="meter beat"><i id="mBeat"></i><span>BEAT</span></div>
+        </div>
+        <div class="busy" id="busy" hidden><span class="spinner"></span><span id="busyText" data-i18n="hud.computing">Berechne…</span></div>
+      </div>
+    </div>
+
+    <div class="transport">
+      <div class="transport-left">
+        <button class="btn icon" id="btnStart" data-i18n-title="transport.start.title" title="Zum Anfang (Pos1)"><svg><use href="#i-start"/></svg></button>
+        <button class="btn play" id="btnPlay" data-i18n-title="transport.play.title" title="Abspielen / Pause (Leertaste)"><svg><use href="#i-play"/></svg></button>
+        <button class="btn icon" id="btnRepeat" data-i18n-title="transport.repeat.title" title="Endlosschleife (R)" aria-pressed="true"><svg><use href="#i-repeat"/></svg></button>
+      </div>
+      <div class="time mono"><span id="timeNow">0:00.0</span><span class="sep">/</span><span id="timeTotal">0:24.0</span></div>
+      <div class="now-info mono" id="nowInfo" data-i18n="transport.ready">Bereit</div>
+      <div class="transport-right">
+        <button class="btn icon" id="btnPng" data-i18n-title="transport.png.title" title="Standbild als PNG speichern"><svg><use href="#i-image"/></svg></button>
+        <button class="btn icon" id="btnWav" data-i18n-title="transport.wav.title" title="Musik als WAV speichern"><svg><use href="#i-wave"/></svg></button>
+        <button class="btn icon" id="btnFull" data-i18n-title="transport.full.title" title="Vollbild (F)"><svg><use href="#i-full"/></svg></button>
+      </div>
+    </div>
+
+    <div class="timeline" id="timeline" role="slider" data-i18n-aria="timeline.aria" aria-label="Zeitleiste" tabindex="0">
+      <canvas id="timelineCanvas"></canvas>
+    </div>
+  </main>
+
+  <aside class="panel inspector" data-i18n-aria="panel.inspector" aria-label="Einstellungen">
+    <nav class="tabs" id="tabs" role="tablist">
+      <button role="tab" data-tab="shader" aria-selected="true" data-i18n="tab.shader">Shader</button>
+      <button role="tab" data-tab="react" data-i18n="tab.react">Reaktion</button>
+      <button role="tab" data-tab="music" data-i18n="tab.music">Musik</button>
+      <button role="tab" data-tab="code" data-i18n="tab.code">GLSL</button>
+      <button role="tab" data-tab="export" data-i18n="tab.export">Export</button>
+    </nav>
+    <div class="tab-body" id="tabBody"></div>
+  </aside>
+</div>
+
+<dialog class="modal" id="exportDialog">
+  <form method="dialog" class="modal-card">
+    <h2 data-i18n="modal.title">MP4 Video exportieren</h2>
+    <p class="modal-sub" id="exportSummary"></p>
+    <div class="progress"><div class="bar" id="exportBar"></div></div>
+    <p class="mono progress-text" id="exportText" data-i18n="transport.ready">Bereit</p>
+    <div class="export-result" id="exportResult" hidden></div>
+    <div class="modal-actions">
+      <button class="btn secondary" id="btnExportCancel" type="button" data-i18n="modal.close">Schließen</button>
+      <button class="btn primary" id="btnExportStart" type="button"><svg><use href="#i-film"/></svg><span data-i18n="modal.start">Export starten</span></button>
+      <a class="btn primary" id="btnExportDownload" hidden download><svg><use href="#i-download"/></svg><span data-i18n="modal.download">MP4 herunterladen</span></a>
+    </div>
+  </form>
+</dialog>
+
+<div class="drop-hint" id="dropHint" hidden>
+  <div data-i18n="drop.hint">Audio-Datei (MP3/WAV/OGG/FLAC) oder Projekt-JSON hier ablegen</div>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M6.5 4.5h4v15h-4zM13.5 4.5h4v15h-4z" fill="currentColor"/></symbol>
+    <symbol id="i-start" viewBox="0 0 24 24"><path d="M5.5 5h2.2v14H5.5z" fill="currentColor"/><path d="M19 5.5v13l-10-6.5z" fill="currentColor"/></symbol>
+    <symbol id="i-repeat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 3.5l3 3-3 3"/><path d="M19.5 6.5H8.5a4.5 4.5 0 0 0-4.5 4.5v.5"/><path d="M7.5 20.5l-3-3 3-3"/><path d="M4.5 17.5h11a4.5 4.5 0 0 0 4.5-4.5v-.5"/></symbol>
+    <symbol id="i-dice" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="8.5" cy="8.5" r="1.3" fill="currentColor"/><circle cx="15.5" cy="15.5" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="15.5" cy="8.5" r="1.3" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1.3" fill="currentColor"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M12 2.5l2.4 6.6 6.6 2.4-6.6 2.4L12 20.5l-2.4-6.6L3 11.5l6.6-2.4z"/></symbol>
+    <symbol id="i-mutate" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 17c4 0 5-10 9-10s4 10 7 10"/><path d="M4 7c4 0 5 10 9 10s4-10 7-10" opacity="0.5"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5.5l11-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 7H4.5V2.5"/><path d="M4.8 7A8.5 8.5 0 1 1 3.5 13"/></symbol>
+    <symbol id="i-redo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M15 7h4.5V2.5"/><path d="M19.2 7A8.5 8.5 0 1 0 20.5 13"/></symbol>
+    <symbol id="i-enter" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h13M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 11a8 8 0 0 0-14.5-4.5M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5M20 20v-4h-4"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.8z"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="M4 17l5-5 4 4 3-3 4 4"/></symbol>
+    <symbol id="i-wave" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10M21 12h0"/></symbol>
+    <symbol id="i-full" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+    <symbol id="i-film" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M7.5 4.5v15M16.5 4.5v15M3.5 9h4M3.5 15h4M16.5 9h4M16.5 15h4"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 3.5h11l3.5 3.5v13.5h-14.5z"/><path d="M8 3.5v5h7v-5M8 20.5v-6h8v6"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 6.5v13h17v-11h-9l-2-2.5h-6z"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 4.5l-3 15"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 15V4M7 9l5-5 5 5M5 20h14"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  </defs>
+</svg>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>

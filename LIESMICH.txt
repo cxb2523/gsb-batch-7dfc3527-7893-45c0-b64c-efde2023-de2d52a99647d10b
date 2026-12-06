@@ -1,0 +1,49 @@
+SEEDREAL SHADER STUDIO — Eigenständige Windows Desktop-App (Tauri 2 + Rust)
+=============================================================================
+
+STARTEN
+-------
+Wenn du das ZIP-Komplettpaket hast:
+  Alle Dateien zusammen in einen beliebigen Ordner entpacken und starten:
+  SeedrealShaderStudio.exe
+
+Kein Browser-Tab, kein Node.js, kein Konsolenfenster und keine Installation
+erforderlich. (Nutzt die auf Windows 10/11 integrierte Edge WebView2 Runtime.)
+
+HIGHLIGHTS
+----------
+- 100 % identische Oberfläche, GLSL-Shader (12 Familien x 1K/4K/16K/64K) und
+  blitzschnelle C++ Web-Audio-Synthese wie die WebApp.
+- Echte Live-HDR-Vorschau im Viewport via WebGPU (rgba16float + Extended Tone
+  Mapping) auf Windows-HDR-Monitoren sowie Nits-Heatmap.
+  (Aktivierung: Tab "Export" -> Dynamikumfang -> "HDR10 (PQ)" oder "HLG".)
+- Eingebetteter Rust-Server (Axum + WebSocket) mit direktem FFmpeg-Export:
+  SDR H.264, HDR10 (PQ) & HLG 10-Bit (HEVC / AV1, NVENC GPU & CPU),
+  Stereo 3D (SBS / TAB), 16-Bit HDR-PNG, 24-Bit WAV und kompakte HTML-Demos.
+- MP3 / WAV / FLAC / OGG / M4A und Projekt-JSON per Drag & Drop ins Fenster
+  ziehen oder über die Buttons laden.
+
+WO LANDEN EXPORTE & DATEN?
+--------------------------
+- MP4-Videos:   Im Ordner "exports\" direkt neben SeedrealShaderStudio.exe
+                (oder unter Videos\Seedreal Shader Studio\, falls schreibgeschützt)
+- Downloads:    Native Windows "Speichern unter..."-Dialoge (PNG, WAV, HTML, JSON, MP4)
+- Einstellungen & Favoriten: %LOCALAPPDATA%\SeedrealShaderStudio\WebView2\
+
+FFMPEG
+------
+Im Komplettpaket-ZIP liegen ffmpeg.exe & ffprobe.exe bereits direkt neben der
+SeedrealShaderStudio.exe und werden automatisch gefunden.
+Bei Nutzung der einzelnen .exe sucht die App automatisch nach FFmpeg in:
+1. FFMPEG_PATH Umgebungsvariable
+2. Direkt neben der .exe (ffmpeg.exe oder ffmpeg\bin\ffmpeg.exe)
+3. System-PATH (oder C:\ffmpeg\bin\ffmpeg.exe — z. B. via: winget install Gyan.FFmpeg)
+
+TASTENKÜRZEL
+------------
+Leertaste   Abspielen / Pause
+Pos1        Zum Anfang springen
+R           Endlosschleife (Repeat) an/aus
+F           Vollbild an/aus
+N           Neuer Zufalls-Shader (Musik bleibt)
+Strg+Enter  Eigenen GLSL-Code im GLSL-Tab live anwenden

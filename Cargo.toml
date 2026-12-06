@@ -1,0 +1,31 @@
+[package]
+name = "seedreal-shader-studio"
+version = "1.1.0"
+edition = "2024"
+description = "Seedreal Shader Studio — Standalone Windows Desktop App (Tauri 2 + WebGPU Live HDR + Rust FFmpeg Engine)"
+
+[[bin]]
+name = "SeedrealShaderStudio"
+path = "src/main.rs"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "process", "io-util", "sync", "time", "fs", "macros"] }
+rust-embed = "8"
+mime_guess = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+dirs = "6"
+rfd = "0.15"
+
+[build-dependencies]
+tauri-build = "2"
+png = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

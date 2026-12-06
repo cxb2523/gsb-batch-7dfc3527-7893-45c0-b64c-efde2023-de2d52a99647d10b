@@ -1,0 +1,14 @@
+# Rust & Tauri build artifacts
+/target/
+/gen/
+
+# Generated runtime / distribution outputs (published via GitHub Releases)
+/exports/
+/SeedrealShaderStudio.exe
+/*.zip
+/dist-staging/
+
+# OS & Editor noise
+.DS_Store
+Thumbs.db
+*.log
